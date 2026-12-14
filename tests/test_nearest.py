@@ -148,6 +148,24 @@ class NearestTests(unittest.TestCase):
         a,_=n.nearest(feed(row(flight='<img src=x>',r='&lt;img&gt;',t='<svg>')),HOME,NOW)
         self.assertEqual(a['displayId'],'ABC123');self.assertEqual(a['aircraftType'],'')
         self.assertNotIn('<',json.dumps(a))
+    def test_type_fields_stay_plain_and_bounded(self):
+        a,_=n.nearest(feed(row(t='S22T',category='A1',desc='CIRRUS SR22T')),HOME,NOW)
+        self.assertEqual(a['aircraftType'],'S22T')
+        self.assertEqual(a['category'],'A1')
+        self.assertEqual(a['typeDesc'],'CIRRUS SR22T')
+        messy,_=n.nearest(feed(row(
+            t='<svg>', category='A1<script>', desc='<b>BOEING 737-800</b> '+'X'*40
+        )),HOME,NOW)
+        self.assertEqual(messy['aircraftType'],'')
+        self.assertEqual(messy['category'],'')
+        self.assertNotIn('<',messy['typeDesc'])
+        self.assertLessEqual(len(messy['typeDesc']),40)
+        self.assertEqual(n.type_description(None),'')
+        self.assertEqual(n.type_description(12),'')
+        self.assertEqual(n.type_description('  BOEING 737-800  '),'BOEING 737-800')
+        missing,_=n.nearest(feed(row(category=1,desc=None)),HOME,NOW)
+        self.assertEqual(missing['category'],'')
+        self.assertEqual(missing['typeDesc'],'')
     def test_non_icao_address_uses_base_adsbx_link(self):
         a,_=n.nearest(feed(row(hex='~abc123')),HOME,NOW)
         self.assertEqual(a['adsbxUrl'],'https://globe.adsbexchange.com/')

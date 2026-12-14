@@ -13,7 +13,7 @@ assert(!ui.validLink('https://globe.adsbexchange.com/?icao=abc123&other=bad','ad
 const sample={state:'ok',generatedAt:100,nearest:{positionTime:100}};
 assert(ui.current(sample,110));assert(!ui.current(sample,121));
 assert(!ui.current({...sample,state:'paused'},101));
-for(const file of ['PlainText.qml','BarWidget.qml','AircraftCard.qml']) {
+for(const file of ['PlainText.qml','BarWidget.qml','AircraftCard.qml','TypeCard.qml']) {
   const s=fs.readFileSync(__dirname+'/../'+file,'utf8');
   if(file==='PlainText.qml')assert(s.includes('textFormat: Text.PlainText'));
   else assert(!/(^|\n)\s*Text\s*\{/.test(s),'Use the PlainText component for network and file data');
@@ -64,3 +64,48 @@ assert.equal(ui.liveAtcDirectoryChecked('kmia'), true);
 assert.equal(ui.liveAtcDirectoryChecked('ksea'), false);
 assert.equal(ui.liveAtcUrl(undefined), '');
 assert.equal(ui.liveAtcUrl('https://example.com'), '');
+
+const typeCode = fs.readFileSync(__dirname+'/../AircraftTypes.js','utf8').replace(/^\.pragma library\s*/, '');
+const types = {}; vm.createContext(types); vm.runInContext(typeCode, types);
+const strings = JSON.parse(fs.readFileSync(__dirname+'/../i18n/en.json','utf8'));
+function labelled(info) {
+  assert.equal(info.known, true);
+  assert.equal(typeof strings[info.labelKey], 'string', info.labelKey);
+  assert(!/[<>]/.test(info.code + info.name + info.category + info.labelKey));
+  return strings[info.labelKey];
+}
+const s22 = types.classify('S22T', 'A1', 'CIRRUS SR22T');
+assert.equal(s22.klass, 'light');
+assert.equal(s22.estimated, false);
+assert.equal(s22.name, 'Cirrus SR22T');
+assert.equal(types.title(s22), 'S22T · Cirrus SR22T');
+assert.equal(labelled(s22), 'Light single-engine prop');
+const heavy = types.classify('B744', 'A5', '');
+assert.equal(heavy.klass, 'wide');
+assert.equal(heavy.engines, 4);
+assert.equal(labelled(heavy), 'Widebody jet');
+assert.equal(types.classify('B738', 'A3', '').engines, 2);
+assert.equal(types.classify('C208', 'A1', '').engines, 1);
+assert.equal(types.classify('C130', 'A5', '').klass, 'turboprop');
+assert.equal(types.classify('C130', 'A5', '').engines, 4);
+const estimated = types.classify('ZZZZ', 'A3', 'BOEING 737-800');
+assert.equal(estimated.estimated, true);
+assert.equal(estimated.klass, 'narrow');
+assert.equal(estimated.name, 'Boeing 737-800');
+assert.equal(labelled(estimated), 'Large aircraft (75,000 to 300,000 lb)');
+assert.equal(strings['type.estimated'], ' (est. from ADS-B category %1)');
+const rotor = types.classify('', 'A7', 'ROBINSON R44');
+assert.equal(rotor.klass, 'heli');
+assert.equal(rotor.estimated, true);
+assert.equal(labelled(rotor), 'Rotorcraft');
+assert.equal(types.classify('', '', '').known, false);
+assert.equal(types.classify('no-such', '', 'helicopter').klass, 'heli');
+const dirty = types.classify('<svg onload=bad>', 'A1<script>', '<b>BOEING</b>');
+assert(!/[<>]/.test(dirty.code + dirty.category));
+const light = types.silhouette('light', 2, 1);
+const heli = types.silhouette('heli', 1, 1);
+assert(light.fill.startsWith('M ') && light.fill.includes('Z') && light.stroke === '');
+assert(heli.stroke.startsWith('M ') && heli.fill.includes('Z'));
+assert(!/https?:|<|>/.test(light.fill + heli.fill + heli.stroke));
+assert.equal(Object.keys(types.index).length, 403);
+console.log('Aircraft types: 403 designators, nine silhouettes and category fallback passed');

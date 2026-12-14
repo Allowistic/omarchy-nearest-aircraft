@@ -61,6 +61,11 @@ def number(value):
     except OverflowError:
         return False
 
+def type_description(value):
+    # ADSB.fi "desc" is a short model name such as "BOEING 737-800"; keep plain text only.
+    if not isinstance(value,str): return ''
+    return re.sub(r'[^A-Za-z0-9 .+/-]','',value).strip()[:40]
+
 def identifier(value, length=16):
     if not isinstance(value,str): return ''
     value=value.strip().upper()
@@ -418,7 +423,7 @@ def nearest(data,home,now,range_miles=DEFAULT_RANGE_MILES,watch_tails=(),squawk_
         watched=bool(tail and tail in watch_tails)
         if alerts_only and not (watched or emergency):continue
         candidates.append({'emergencySquawk':emergency,'watched':watched,'hex':code.lower(),'displayId':display,'idKind':kind,'tail':tail,'callsign':callsign,
-            'military':military,'aircraftType':identifier(row.get('t'),12),'altitudeFt':altitude,'altitudeBasis':basis,
+            'military':military,'aircraftType':identifier(row.get('t'),12),'category':identifier(row.get('category'),3),'typeDesc':type_description(row.get('desc')),'altitudeFt':altitude,'altitudeBasis':basis,
             'distanceMi':metres/1609.344,'bearingDeg':bearing,'direction':direction,'positionTime':position_time,
             'fr24Url':fr24,'adsbxUrl':adsbx, '_radio':(lat,lon,baro,row.get('track'),row.get('baro_rate'))})
     if not candidates:return None,counts
