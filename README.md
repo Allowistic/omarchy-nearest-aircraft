@@ -16,6 +16,7 @@ A compact Omarchy bar widget showing the nearest **reported airborne aircraft** 
 - Red emergency squawk alerts, an orange tail-number watchlist and a selectable tracker that opens in your default browser.
 - Separate range controls for watched tails and emergency squawks, plus an aircraft-based U.S. LiveATC directory lookup.
 - Theme-aware compact readout, local home settings, pause/resume and demonstration mode.
+- Hover the readout to see the aircraft type: a local silhouette, type code and name.
 - Live aircraft data from [ADSB.fi](https://adsb.fi/), refreshed every ten seconds while configured and enabled.
 
 ## Screenshots

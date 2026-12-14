@@ -4,6 +4,7 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "UiSafe.js" as Safe
+import "AircraftTypes.js" as Types
 
 BarWidget {
     id: root
@@ -34,6 +35,19 @@ BarWidget {
     readonly property string idText: aircraft ? Safe.plain(aircraft.watched ? aircraft.tail : aircraft.displayId,12) : ""
     readonly property string altitudeText: aircraft && Safe.number(aircraft.altitudeFt) ? I18n.formatNumber(Math.round(aircraft.altitudeFt),0) + " ft" : "? ft"
     readonly property string distanceText: aircraft ? I18n.formatNumber(aircraft.distanceMi,1) + " mi" : ""
+    // Hover card: silhouette of the aircraft type, drawn locally (see AircraftTypes.js).
+    readonly property var typeInfo: aircraft ? Types.classify(aircraft.aircraftType, aircraft.category, aircraft.typeDesc) : null
+    readonly property bool typeAvailable: typeInfo !== null && typeInfo.known
+    property bool typeSuppressed: false
+    property bool typeShown: false
+    readonly property int typeEdge: !bar ? Edges.Bottom : bar.position === "bottom" ? Edges.Top : bar.position === "left" ? Edges.Right : bar.position === "right" ? Edges.Left : Edges.Bottom
+    readonly property bool typeWanted: typeAvailable && button.tooltipHovered && !opened && !typeSuppressed
+    onTypeWantedChanged: if (!typeWanted) typeShown = false
+    Timer { interval: 350; running: root.typeWanted; onTriggered: root.typeShown = true }
+    Connections {
+        target: button
+        function onTooltipHoveredChanged() { if (!button.tooltipHovered) root.typeSuppressed = false }
+    }
     implicitWidth: vertical ? barSize : Style.space(250)
     implicitHeight: vertical ? Style.space(250) : barSize
 
@@ -45,9 +59,11 @@ BarWidget {
         labelVisible: false
         hasVisualContent: true
         pressable: true
-        tooltipText: Safe.plain(root.fresh ? strings.t("tooltip.aircraft").arg((root.alertLabel ? root.alertLabel + " · " : "") + root.idText).arg(root.altitudeText).arg(root.distanceText) : root.statusText)
+        // The type card replaces the text tooltip while there is a type to draw.
+        tooltipText: root.fresh && root.typeAvailable ? "" : Safe.plain(root.fresh ? strings.t("tooltip.aircraft").arg((root.alertLabel ? root.alertLabel + " · " : "") + root.idText).arg(root.altitudeText).arg(root.distanceText) : root.statusText)
         onPressed: function(code) {
             if (root.bar) root.bar.hideTooltip(root)
+            root.typeSuppressed = true
             if (code === Qt.MiddleButton) root.toggleView(true)
             else if (code === Qt.RightButton) root.toggleView(false)
             else if (code === Qt.LeftButton) {
@@ -111,6 +127,25 @@ BarWidget {
             }
             PlainText { visible:!root.fresh; anchors.centerIn:parent; text:root.statusText; color:root.foreground; wrapMode:Text.NoWrap; font.pixelSize:Style.font.bodySmall }
         }
+    }
+    PopupWindow {
+        id: typePopup
+        visible: root.typeShown && root.typeAvailable && root.bar !== null
+        color: "transparent"
+        mask: Region {}
+        implicitWidth: Math.ceil(typeCard.implicitWidth)
+        implicitHeight: Math.ceil(typeCard.implicitHeight)
+        anchor {
+            item: root
+            edges: root.typeEdge
+            gravity: root.typeEdge
+            adjustment: PopupAdjustment.Slide
+            margins.top: Style.space(6)
+            margins.bottom: Style.space(6)
+            margins.left: Style.space(6)
+            margins.right: Style.space(6)
+        }
+        TypeCard { id: typeCard; info: root.typeInfo }
     }
     readonly property bool opened: panel.opened
     readonly property bool popoutSwitchClosing: false

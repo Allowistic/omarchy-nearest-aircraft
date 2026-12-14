@@ -14,13 +14,13 @@ Extract the ZIP. In a terminal inside the extracted folder containing manifest.j
   omarchy plugin validate .
   mkdir -p "$base"
   mkdir -m 700 "$base/$id"
-  cp -R *.qml UiSafe.js nearest.py manifest.json atc_us.json radio_us.json i18n "$base/$id/"
+  cp -R *.qml UiSafe.js AircraftTypes.js nearest.py manifest.json atc_us.json radio_us.json i18n "$base/$id/"
   omarchy plugin enable "$id" --section centerBegin --index 0
   omarchy restart shell
 )
 ```
 
-Set a location in the popup. A nearby public landmark works. ADSB.fi receives an approximate search centre. Middle-click for range and alert settings. To end the trial, stop following, pause polling and run `omarchy plugin disable shaggyrs6.nearest-aircraft`. This leaves the files and settings in place.
+Set a location in the popup. A nearby public landmark works. ADSB.fi receives an approximate search centre. Middle-click for range and alert settings. Hover the bar readout for a moment to see the aircraft type. The card is drawn locally and hides on click and while the panel is open. To end the trial, stop following, pause polling and run `omarchy plugin disable shaggyrs6.nearest-aircraft`. This leaves the files and settings in place.
 
 ## Worldwide
 
