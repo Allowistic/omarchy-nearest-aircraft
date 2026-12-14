@@ -1,3 +1,19 @@
+# Nearest Aircraft v0.3.0-beta.1 · 14 December 2026
+
+**Follow a flight worldwide wherever ADSB.fi has fresh coverage.** Right-click an aircraft with a standard ICAO address and choose **Follow this aircraft**. The bar stays with it beyond your usual radius. Choose **Stop following** to return to the nearest aircraft.
+
+- **◎** marks the selected aircraft. **! ◎** means the same aircraft also has a watchlist or emergency alert. An unrelated emergency temporarily takes priority.
+- **Awaiting position** keeps the selection while fresh airborne reports are missing. Closing the popup keeps following. Restarting the shell clears the temporary selection.
+- **US LiveATC suggestions** use position, altitude and direction. The offline snapshot includes FAA radio records for 1,806 airports. Some US approaches, departures and towers show estimated frequencies. During climb or descent a regional Center directory may be the best match.
+- Selected Nashville matches open a browser player. Other locations generally open a directory. Memphis estimates can show a known gap in listening coverage. A browser player already open stays on its channel.
+- This trial also includes the Pause fix, clearer clock and Retry messages, rate-limit recovery for Any range, longer feed timeouts and bounded local diagnostics.
+
+Following can send the aircraft's address to ADSB.fi. Radio matching happens locally. These estimates cannot confirm controller assignments or reception. For hobby use only.
+
+See [the tester guide](TESTING.md) for installation, examples and feedback.
+
+---
+
 # Nearest Aircraft v0.2.2
 
 - **Automatic feed recovery.** The aircraft feed retries after temporary outages and rate limits. Retry delays start at 20 seconds and increase to 10 minutes. A longer provider cooldown takes precedence. Access restrictions still require manual retry.

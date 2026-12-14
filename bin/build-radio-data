@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Print an offline radio snapshot. Run manually with a NASR effective date."""
+import csv
+import datetime
+import io
+import json
+from pathlib import Path
+import re
+import runpy
+import sys
+from urllib.request import urlopen
+import zipfile
+
+cycle = datetime.date.fromisoformat(sys.argv[1])
+prefix = cycle.strftime('%d_%b_%Y')
+root = Path(__file__).resolve().parent.parent
+faa = runpy.run_path(str(root / 'bin/update-atc-data'))
+
+
+def rows(name, table):
+    url = f'https://nfdc.faa.gov/webContent/28DaySub/extra/{prefix}_{name}_CSV.zip'
+    with urlopen(url, timeout=30) as response:
+        with zipfile.ZipFile(io.BytesIO(response.read())) as archive:
+            with archive.open(table + '.csv') as file:
+                yield from csv.DictReader(io.TextIOWrapper(file, encoding='latin1'))
+
+
+airports = {r['ARPT_ID']: r for r in rows('APT', 'APT_BASE')}
+known = {r[0] for r in json.loads((root / 'atc_us.json').read_text())['airports']}
+stations = {}
+states = set()
+for r in rows('FRQ', 'FRQ'):
+    apt = airports.get(r['SERVICED_FACILITY'])
+    if not apt or not re.fullmatch(r'1[123]\d(?:\.\d{1,3})?', r['FREQ']):
+        continue
+    code = apt['ICAO_ID'] or apt['ARPT_ID']
+    freq = float(r['FREQ'])
+    if code not in known or not 118 <= freq < 137 or freq == 121.5:
+        continue
+    uses = r['FREQ_USE'].split()
+    for role, token in [('Tower','LCL/P'), ('Approach','APCH/P'), ('Departure','DEP/P')]:
+        if token not in uses:
+            continue
+        states.add(r['SERVICED_STATE'])
+        variation = int(apt['MAG_VARN'] or 0) * (-1 if apt['MAG_HEMIS']=='W' else 1)
+        station = stations.setdefault(code, {'variation': variation})
+        item = [f'{freq:.3f}', r['SECTORIZATION'], 'APCH/P' in uses and 'DEP/P' in uses]
+        options = station.setdefault(role, [])
+        if item not in options:
+            options.append(item)
+
+lower = []
+data = faa['query'](faa['AIRSPACE'], where="TYPE_CODE='ARTCC' AND LEVEL_='L'",
+                    outFields='IDENT,NAME', outSR=4326, geometryPrecision=4, f='geojson')
+for feature in data['features']:
+    props = feature['properties']
+    geo = feature['geometry']
+    for rings in ([geo['coordinates']] if geo['type']=='Polygon' else geo['coordinates']):
+        lower.append([props['IDENT'], props['NAME'].title() + ' Center',
+                      [faa['unwrap'](ring) for ring in rings]])
+if len(states - {'','DC','PR','GU','VI','MP'}) != 50 or len({r[0] for r in lower}) != 21:
+    raise ValueError('Incomplete US coverage')
+print(json.dumps(dict(cycle=str(cycle), stations=stations, lower=lower),
+                 separators=(',', ':'), sort_keys=True))

@@ -38,8 +38,20 @@ for (const hint of ['memphis', 'memphisSmyrna', 'memphisClarksville']) {
   assert.equal(ui.atcHint(hint), hint);
   assert.equal(ui.liveAtcUrl(hint), 'https://www.liveatc.net/search/?icao=zme');
 }
-assert.equal(ui.liveAtcUrl('approachEast'), 'https://www.liveatc.net/search/?icao=kbna');
+for (const [hint, mount] of Object.entries({
+  approachEast: 'kbna_app_east', approachWest: 'kbna_app_west',
+  nashvilleFinal: 'kbna_app_final', tower: 'kbna_twr'
+})) {
+  assert.equal(ui.liveAtcUrl(hint, 'KBNA'), 'https://www.liveatc.net/hlisten.php?mount=' + mount + '&icao=kbna');
+  assert.equal(ui.liveAtcDirectoryUrl(hint, 'KBNA'), 'https://www.liveatc.net/search/?icao=kbna');
+  assert.equal(ui.nashvillePlayer(hint, 'KATL'), '');
+}
+assert.equal(ui.nashvillePlayer('constructor', 'KBNA'), '');
+assert.equal(ui.nashvillePlayer('approachEast', 'KBNA&extra=1'), '');
+assert.equal(ui.liveAtcUrl('nashville', 'KBNA'), 'https://www.liveatc.net/search/?icao=kbna');
 assert.equal(ui.liveAtcUrl('atlantaFinalNorth'), 'https://www.liveatc.net/search/?icao=katl');
+assert.equal(ui.liveAtcUrl('regionalCenter', 'ZAN'), 'https://www.liveatc.net/search/?icao=zan');
+assert.equal(ui.liveAtcUrl('regionalCenter', 'ZME&x=1'), '');
 assert.equal(ui.liveAtcUrl('center', 'ZTL'), 'https://www.liveatc.net/search/?icao=ztl');
 assert.equal(ui.liveAtcUrl('airportApproach', 'KMIA'), 'https://www.liveatc.net/search/?icao=kmia');
 assert.equal(ui.liveAtcUrl('center', 'ZMA'), 'https://www.liveatc.net/search/?icao=zma');

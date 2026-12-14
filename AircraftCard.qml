@@ -33,11 +33,21 @@ ColumnLayout {
     onSavedRangeTextChanged: if (rangeInput && !rangeInput.activeFocus) rangeInput.text = savedRangeText
     readonly property bool inputFocused: latitude.activeFocus || longitude.activeFocus || rangeInput.activeFocus || tailInput.activeFocus || trackerPicker.popupOpen || watchRangePicker.popupOpen || squawkRangePicker.popupOpen
     readonly property bool configured: svc && svc.data.configured === true
+    readonly property bool following: svc && svc.following
     readonly property bool fresh: svc && svc.fresh
     readonly property var aircraft: fresh ? svc.aircraft : null
     readonly property string atcCode: root.aircraft ? Safe.plain(root.aircraft.atcCode, 4) : ""
     readonly property string atcHint: root.aircraft ? Safe.atcHint(root.aircraft.atcHint, root.aircraft.atcCode) : ""
     readonly property string liveAtcDirectory: Safe.liveAtcDirectory(root.atcHint, root.aircraft ? root.aircraft.atcCode : "")
+    readonly property string playerUrl: Safe.nashvillePlayer(atcHint, aircraft ? aircraft.atcCode : "")
+    readonly property string directoryUrl: Safe.liveAtcDirectoryUrl(atcHint, aircraft ? aircraft.atcCode : "")
+    readonly property string alternateHint: {
+        if (!playerUrl) return ""
+        if (atcHint === "nashvilleFinal") return "tower"
+        if (aircraft.descendingToFinal && (atcHint === "approachEast" || atcHint === "approachWest"))
+            return "nashvilleFinal"
+        return ""
+    }
     readonly property bool liveAtcCoverageUnverified: liveAtcDirectory !== "" && !Safe.liveAtcDirectoryChecked(liveAtcDirectory)
     readonly property bool liveAtcFeedUnlisted: atcHint === "memphisSmyrna" || atcHint === "memphisClarksville"
     readonly property bool demo: svc && svc.demo
@@ -74,11 +84,11 @@ ColumnLayout {
             root.inputError=!success
         }
     }
-    PlainText { Layout.fillWidth:true; text:root.settingsMode ? strings.t("settings.title") : root.demo ? strings.t("title.demo") : strings.t("title"); font.pixelSize:Style.font.subtitle; font.bold:true }
+    PlainText { Layout.fillWidth:true; text:root.settingsMode ? strings.t("settings.title") : root.demo ? strings.t("title.demo") : root.following ? strings.t(svc.emergencyOverride ? "follow.override" : "follow.active").arg(svc.followLabel) : strings.t("title"); font.pixelSize:Style.font.subtitle; font.bold:true }
     PlainText {
         Layout.fillWidth:true
         visible: !root.settingsMode && !root.fresh
-        text: strings.t("state." + (!svc ? "loading" : svc.data.state === "ok" ? "stale" : svc.data.state),strings.t("state.error"))
+        text: strings.t("state." + (!svc ? "loading" : svc.waitingForFlight ? "waitingForFlight" : svc.data.state === "ok" ? "stale" : svc.data.state),strings.t("state.error"))
     }
     ColumnLayout {
         visible: !root.settingsMode && root.fresh
@@ -97,6 +107,22 @@ ColumnLayout {
         PlainText { Layout.fillWidth:true; text:aircraft ? strings.t("details.age").arg(I18n.formatNumber(Math.max(0,Math.floor(svc.now-aircraft.positionTime)),0)) : ""; opacity:.72 }
         PlainText { Layout.fillWidth:true; text:aircraft ? strings.t("identity."+aircraft.idKind) : ""; opacity:.72; font.pixelSize:Style.font.bodySmall }
         PlainText { Layout.fillWidth:true; visible:aircraft && aircraft.military; text:strings.t("details.military"); font.pixelSize:Style.font.bodySmall }
+    }
+    Ui.Button {
+        objectName:"followFlight"
+        visible: !root.settingsMode && !root.demo && (root.following || (root.fresh && /^[0-9a-f]{6}$/.test(root.aircraft.hex)))
+        Layout.fillWidth:true
+        text: strings.t(root.following ? "follow.stop" : "follow.start")
+        enabled: svc && !svc.busy
+        focusable:true
+        onClicked: svc.toggleFollow()
+    }
+    PlainText {
+        Layout.fillWidth:true
+        visible: !root.settingsMode && !root.demo && !root.following && root.fresh && /^[0-9a-f]{6}$/.test(root.aircraft.hex)
+        text: strings.t("follow.privacy")
+        font.pixelSize:Style.font.bodySmall
+        opacity:.72
     }
     Ui.Button {
         visible:!root.settingsMode
@@ -120,10 +146,13 @@ ColumnLayout {
         objectName:"atcFrequency"
         text: {
             if (!root.atcHint) return ""
-            var label = strings.t("atc." + root.atcHint)
+            var mhz = root.aircraft.atcMHz
+            var exact = typeof mhz === "string" && /^1(?:1[89]|2[0-9]|3[0-6])\.[0-9]{3}$/.test(mhz)
+            var label = strings.t((exact ? "frequency." : "atc.") + root.atcHint)
             if (!label.includes("%1")) return label
             var facility = Safe.plain(root.aircraft.atcName, 64)
-            return label.arg(facility ? facility + " (" + root.atcCode + ")" : root.atcCode)
+            var name = facility ? facility + " (" + root.atcCode + ")" : root.atcCode
+            return exact ? label.arg(name).arg(mhz) : label.arg(name)
         }
         font.pixelSize:Style.font.bodySmall
         opacity:.72
@@ -140,11 +169,35 @@ ColumnLayout {
         objectName:"openLiveAtc"
         visible:!root.settingsMode && root.atcHint !== ""
         Layout.fillWidth:true
-        text:root.liveAtcCoverageUnverified ? strings.t("links.liveatcCheck")
+        text:root.playerUrl ? strings.t("player." + root.atcHint)
+            : root.liveAtcCoverageUnverified ? strings.t("links.liveatcCheck")
             : strings.t("links.liveatc." + root.liveAtcDirectory, strings.t("links.liveatc"))
         bordered:true
         focusable:true
-        onClicked:if (root.aircraft) Qt.openUrlExternally(Safe.liveAtcUrl(root.atcHint, root.aircraft.atcCode))
+        onClicked: {
+            if (!root.aircraft) return
+            var url = Safe.liveAtcUrl(root.atcHint, root.aircraft.atcCode)
+            if (url) Qt.openUrlExternally(url)
+        }
+    }
+    Ui.Button {
+        objectName: "alternateLiveAtc"
+        visible: !root.settingsMode && root.alternateHint !== ""
+        Layout.fillWidth: true
+        text: root.alternateHint ? strings.t("alternate." + root.alternateHint) : ""
+        focusable: true
+        onClicked: {
+            var url = Safe.nashvillePlayer(root.alternateHint, root.atcCode)
+            if (root.fresh && url) Qt.openUrlExternally(url)
+        }
+    }
+    Ui.Button {
+        objectName: "browseLiveAtc"
+        visible: !root.settingsMode && root.playerUrl !== ""
+        Layout.fillWidth: true
+        text: strings.t("links.liveatc.kbna")
+        focusable: true
+        onClicked: if (root.fresh && root.directoryUrl) Qt.openUrlExternally(root.directoryUrl)
     }
     PlainText {
         visible:!root.settingsMode && svc && svc.data.wideAlertUnavailable === true

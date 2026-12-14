@@ -7,6 +7,7 @@ import "Aircraft" as Aircraft
 ShellRoot {
  Aircraft.Service {
  id:svc
+ stateDirectory:Quickshell.env("NEAREST_GUI_STATE")
  settings:({demoMode:true,rangeMiles:70})
  property string visitedTracker: ""
  function visit(provider) { visitedTracker = provider; return true }
@@ -45,6 +46,12 @@ ShellRoot {
  function test_aircraftMouseButtons() {
  try {
  tryVerify(function(){return svc.fresh},5000)
+ var initialReport = svc.data
+ svc.data = {state:"rateLimited", configured:true, nearest:null}
+ compare(widget.statusText, "✈ Feed rate limited")
+ svc.data = {state:"clockSkew", configured:true, nearest:null}
+ compare(widget.statusText, "✈ Check system clock")
+ svc.data = initialReport
  if(Quickshell.env("NEAREST_TEST_BAR_IMAGE")) {
  var barCaptured=false
  verify(widget.grabToImage(function(image){image.saveToFile(Quickshell.env("NEAREST_TEST_BAR_IMAGE"));barCaptured=true}))
@@ -75,12 +82,25 @@ ShellRoot {
  svc.data = Object.assign({}, demoData, {nearest:Object.assign({}, demoData.nearest, {atcHint:"memphis"})})
  verify(atc.text.includes("Sector frequency unknown"))
  verify(!coverage.visible)
- svc.data = Object.assign({}, demoData, {nearest:Object.assign({}, demoData.nearest, {atcHint:"approachEast", altitudeFt:6000})})
+ svc.data = Object.assign({}, demoData, {nearest:Object.assign({}, demoData.nearest, {atcHint:"approachEast", atcCode:"KBNA", descendingToFinal:true, altitudeFt:6000})})
  verify(atc.text.startsWith("Estimated frequency · 118.400 MHz · "))
  verify(!coverage.visible)
  verify(radio.text.includes("Listen on LiveATC"))
  compare(card.liveAtcDirectory,"kbna")
+ compare(card.playerUrl, "https://www.liveatc.net/hlisten.php?mount=kbna_app_east&icao=kbna")
+ var alternate = findChild(widget, "alternateLiveAtc")
+ var browse = findChild(widget, "browseLiveAtc")
+ verify(browse.visible && alternate.visible && alternate.text.includes("124.750"))
  capture(card, "NEAREST_TEST_NASHVILLE_IMAGE")
+ for (var item of [["approachWest","kbna_app_west","119.350"], ["nashvilleFinal","kbna_app_final","124.750"], ["tower","kbna_twr","118.600"]]) {
+     svc.data = Object.assign({}, demoData, {nearest:Object.assign({}, demoData.nearest, {atcHint:item[0], atcCode:"KBNA"})})
+     compare(card.playerUrl, "https://www.liveatc.net/hlisten.php?mount=" + item[1] + "&icao=kbna")
+     verify(radio.text.includes(item[2]))
+     compare(alternate.visible, item[0] === "nashvilleFinal")
+ }
+ svc.data = {state:"offline", configured:true, nearest:null}
+ verify(!radio.visible && !browse.visible && !alternate.visible)
+ compare(card.playerUrl, "")
  svc.data = Object.assign({}, demoData, {nearest:Object.assign({}, demoData.nearest,
      {atcHint:"atlantaTowerNorth", altitudeFt:1400})})
  compare(card.liveAtcDirectory,"katl")
@@ -95,6 +115,7 @@ ShellRoot {
  svc.data = Object.assign({}, demoData, {nearest:nationwideCases.miamiArrival})
  compare(card.liveAtcDirectory,"kmia")
  verify(atc.text.includes("Miami Intl (KMIA)"))
+ verify(atc.text.includes("Estimated frequency · 120.500 MHz"))
  verify(!coverage.visible)
  capture(card, "NEAREST_TEST_MIAMI_ARRIVAL_IMAGE")
  svc.data = Object.assign({}, demoData, {nearest:nationwideCases.floridaOverflight})
@@ -109,6 +130,8 @@ ShellRoot {
  verify(radio.text.includes("Check LiveATC directory"))
  svc.data = Object.assign({}, demoData, {nearest:Object.assign({}, demoData.nearest, {atcHint:"nashville"})})
  verify(atc.text.includes("Nashville (KBNA)"))
+ verify(radio.text.includes("Browse Nashville feeds"))
+ verify(!browse.visible && !alternate.visible)
  svc.data = Object.assign({}, demoData, {nearest:Object.assign({}, demoData.nearest, {atcHint:""})})
  verify(!atc.visible && !radio.visible)
  svc.data = demoData
@@ -203,6 +226,50 @@ ShellRoot {
  verify(ad.text.includes("FlightAware"))
  verify(card.changeRange(1));tryCompare(svc,"rangeMiles",1,3000)
  verify(!widget.setRange(0));verify(!widget.setRange(101))
+ // Use an isolated, unconfigured home. Inject only synthetic reports.
+ verify(svc.stateDirectory.length > 0)
+ widget.settings = {demoMode:false, rangeMiles:20}
+ tryCompare(svc,"demo",false)
+ tryVerify(() => svc.data.state === "configure",5000)
+ var now = Date.now()/1000
+ var arrival = Object.assign({}, nationwideCases.miamiArrival, {positionTime:now})
+ svc.data = {state:"ok", generatedAt:now, configured:true, nearest:arrival}
+ var alertIcon = findChild(widget,"alertIcon")
+ var flightIcon = findChild(widget,"flightIcon")
+ verify(!alertIcon.visible && flightIcon.visible)
+ compare(flightIcon.text,"✈")
+ var follow = findChild(widget,"followFlight")
+ tryVerify(() => follow.visible && follow.enabled)
+ mouseClick(follow)
+ verify(svc.following)
+ compare(svc.aircraft.hex,arrival.hex)
+ compare(follow.text,"Stop following")
+ verify(!alertIcon.visible && flightIcon.visible)
+ compare(flightIcon.text,"◎")
+ var watched = Object.assign({}, arrival, {watched:true})
+ svc.data = Object.assign({}, svc.data, {followed:watched})
+ verify(alertIcon.visible && flightIcon.visible)
+ compare(alertIcon.text,"!")
+ compare(alertIcon.color.toString(),"#ff992e")
+ compare(flightIcon.text,"◎")
+ compare(flightIcon.color, Commons.Color.accent)
+ tryVerify(() => flightIcon.x >= alertIcon.x + alertIcon.width)
+ var urgent = Object.assign({}, watched, {emergencySquawk:"7700"})
+ svc.data = Object.assign({}, svc.data, {followed:urgent})
+ verify(alertIcon.visible && flightIcon.visible)
+ compare(alertIcon.color.toString(),"#ff5252")
+ compare(flightIcon.text,"◎")
+ svc.data = Object.assign({}, svc.data, {nearest:Object.assign({},urgent,{hex:"ffffff"})})
+ verify(alertIcon.visible && !flightIcon.visible)
+ svc.data = Object.assign({}, svc.data, {nearest:arrival, followed:watched})
+ verify(findChild(widget,"atcFrequency").text.includes("120.500 MHz"))
+ svc.data = {state:"empty",configured:true,generatedAt:now,nearest:null,followed:null}
+ verify(svc.waitingForFlight)
+ verify(!findChild(widget,"openLiveAtc").visible)
+ compare(widget.statusText,"◎ Awaiting position")
+ wait(100)
+ mouseClick(follow)
+ verify(!svc.following)
  console.log("REGRESSION PASS: left-click opens saved tracker for fresh aircraft; right-click details and middle-click settings verified")
  widget.close()
  } catch (error) {

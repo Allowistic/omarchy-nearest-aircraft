@@ -21,6 +21,10 @@ import time
 from urllib.parse import quote
 
 INTERVAL = 10
+NEARBY_REQUEST_TIMEOUT = 20
+WATCHLIST_REQUEST_TIMEOUT = 6
+SQUAWK_REQUEST_TIMEOUT = 2
+PREVIOUS_TIMEOUT_MS = {'nearby': 8000, 'watchlist': 2000}
 FEED_BACKOFF_SECONDS = (20, 40, 80, 160, 320, 600)
 MAX_AGE = 20
 DEFAULT_RANGE_MILES = 70
@@ -29,6 +33,16 @@ MAX_BODY = 2_000_000
 MAX_HEADERS = 65_536
 MAX_LOCAL_STATE = 4096
 MAX_WATCH_LIST = 511
+MAX_FEED_DIAGNOSTICS = 48
+MAX_CURL_TIMING_BYTES = 256
+CURL_TIMINGS = (
+    ('dnsMs', 'time_namelookup'), ('tcpMs', 'time_connect'),
+    ('tlsMs', 'time_appconnect'), ('readyMs', 'time_pretransfer'),
+    ('firstByteMs', 'time_starttransfer'), ('totalMs', 'time_total'),
+)
+CURL_TIMING_FORMAT = '%{stderr}NA-TIMING %{response_code} ' + ' '.join(
+    '%{' + variable + '}' for _, variable in CURL_TIMINGS
+) + '\n'
 PR_SET_PDEATHSIG = 1
 stopping = False
 DEFAULT_STATE = Path(os.environ.get('XDG_STATE_HOME', str(Path.home()/'.local/state'))) / 'nearest-aircraft'
@@ -104,6 +118,30 @@ MEMPHIS_SECTOR_61 = (
 )
 
 
+# FAA AIP KBNA AD 2.12, threshold latitude, longitude and true inbound course.
+NASHVILLE_RUNWAYS = (
+    (36.103331, -86.687961, 18), (36.124234, -86.679597, 198),  # 02C / 20C
+    (36.117676, -86.686475, 18), (36.137842, -86.678565, 198),  # 02L / 20R
+    (36.112713, -86.667643, 18), (36.133614, -86.659277, 198),  # 02R / 20L
+    (36.141278, -86.695355, 133), (36.120496, -86.668178, 313),  # 13 / 31
+)
+
+
+def nashville_on_final(lat, lon, track, height):
+    # Estimate only for a descent close to an extended runway centreline.
+    for runway_lat, runway_lon, course in NASHVILLE_RUNWAYS:
+        if track_difference(track, course) > 12:
+            continue
+        distance, inbound, _ = distance_bearing(lat, lon, runway_lat, runway_lon)
+        miles = distance / 1852
+        offset = track_difference(inbound, course)
+        if (3 <= miles <= 10 and offset < 90
+                and miles * math.sin(math.radians(offset)) <= 0.35
+                and 180 * miles <= height <= 480 * miles):
+            return True
+    return False
+
+
 ATLANTA_NORTH_FINAL = (
     (33.6495344, -84.4390256, 90),   # 08L threshold, true course
     (33.6495421, -84.4094539, 270),  # 26R threshold, true course
@@ -146,10 +184,48 @@ def atc_data():
     return (), ()
 
 
+@lru_cache(maxsize=1)
+def radio_data():
+    data = read_local(Path(__file__).with_name('radio_us.json'), {}, max_bytes=1_000_000, allow_root=True)
+    return data if isinstance(data, dict) else {}
+
+
+def terminal_frequency(hint, code, radial):
+    role = {'airportApproach':'Approach', 'airportDeparture':'Departure',
+            'airportTower':'Tower'}.get(hint)
+    station = radio_data().get('stations', {}).get(code, {})
+    if not role or not station:
+        return ''
+    magnetic = (radial - station['variation']) % 360
+    matches = []
+    for freq, sector, shared in station.get(role, []):
+        arc = re.fullmatch(r'(\d{3})-(\d{3})(?: [NESWORTH/]+)?', sector)
+        if arc:
+            start, end = map(int, arc.groups())
+            # Leave room for variation drift and handoffs near a boundary.
+            if not 6 <= (magnetic - start) % 360 <= (end - start) % 360 - 6:
+                continue
+        elif sector in ('NORTH','EAST','SOUTH','WEST'):
+            if track_difference(magnetic, ('NORTH','EAST','SOUTH','WEST').index(sector)*90) > 40:
+                continue
+        elif sector:
+            # Runway, fix and procedure restrictions require extra evidence.
+            return ''
+        matches.append((shared, freq))
+    dedicated = {f for shared, f in matches if not shared}
+    choices = dedicated or {f for _, f in matches}
+    return next(iter(choices)) if len(choices) == 1 else ''
+
+
 def center_hint(lat, lon, baro):
-    for code, name, rings in atc_data()[1]:
+    regions = atc_data()[1]
+    if baro < 20000:
+        regions = radio_data().get('lower', []) + [r for r in regions if r[0] in ('ZHN','TJZS')]
+    for code, name, rings in regions:
         if not inside_sector(lat, lon, rings[0]) or any(inside_sector(lat, lon, hole, inset=False) for hole in rings[1:]):
             continue
+        if baro < 20000:
+            return 'regionalCenter', code, name
         if code == 'ZME':
             # Leave room around altitude transitions and sector edges.
             if 25000 <= baro <= 33500 and inside_sector(lat, lon, MEMPHIS_SECTOR_62):
@@ -209,12 +285,14 @@ def terminal_candidates(lat, lon, baro, track, vertical_rate):
         yield score, code, name, towered, height, distance_nm, radial, aligned
 
 
-def atc_lookup(lat, lon, baro, track, vertical_rate):
+def atc_lookup(lat, lon, baro, track, vertical_rate, *, details=None):
     if number(baro) and 20000 <= baro <= 60000:
         return center_hint(lat, lon, baro)
 
     candidates = sorted(terminal_candidates(lat, lon, baro, track, vertical_rate))
     if not candidates:
+        if number(baro) and 10000 <= baro < 20000:
+            return center_hint(lat, lon, baro)
         return '', '', ''
     score, code, name, towered, height, distance_nm, radial, aligned = candidates[0]
     if len(candidates) > 1 and candidates[1][0] - score < 1:
@@ -234,12 +312,18 @@ def atc_lookup(lat, lon, baro, track, vertical_rate):
         if aligned and height is not None:
             if distance_nm <= 4 and 750 <= baro <= 1500:
                 hint = 'tower'
+            elif vertical_rate < 0 and nashville_on_final(lat, lon, track, height):
+                hint = 'nashvilleFinal'
             elif 5 <= distance_nm and 2000 <= baro <= 9000:
                 # FAA KBNA ILS/LOC RWY 2L: margin around the printed sector split.
                 if 38 <= radial <= 188:
                     hint = 'approachEast'
                 elif radial >= 205 or radial <= 21:
                     hint = 'approachWest'
+    if details is not None:
+        frequency = terminal_frequency(hint, code, radial)
+        if frequency:
+            details['atcMHz'] = frequency
     return hint, code, name
 
 
@@ -284,14 +368,18 @@ def wide_alert_queries(watch_tails, squawk_codes, watch_any, squawk_any):
                 yield f'{API_BASE}/v2/sqk/{code}', (), (code,)
 
 
-def nearest(data,home,now,range_miles=DEFAULT_RANGE_MILES,watch_tails=(),squawk_codes=EMERGENCY_CODES,*,alerts_only=False):
+class ClockSkewError(ValueError):
+    """A valid feed timestamp falls outside the allowed local clock window."""
+
+
+def nearest(data,home,now,range_miles=DEFAULT_RANGE_MILES,watch_tails=(),squawk_codes=EMERGENCY_CODES,*,alerts_only=False,only_hex=None):
     if not valid_range(range_miles):raise ValueError("range")
     if not isinstance(data,dict) or not isinstance(data.get('ac'),list) or len(data['ac'])>5000:
         raise ValueError('schema')
     timestamp=data.get('now')
     if not number(timestamp) or not 1e12<timestamp<1e13: raise ValueError('clock')
     timestamp/=1000
-    if now-timestamp>60 or timestamp-now>5:raise ValueError('clock')
+    if now-timestamp>60 or timestamp-now>5:raise ClockSkewError('clock')
     candidates=[];counts={'received':len(data['ac']),'eligible':0,'groundRejected':0,'staleRejected':0,'invalidRejected':0}
     seen=set()
     for row in data['ac']:
@@ -299,6 +387,7 @@ def nearest(data,home,now,range_miles=DEFAULT_RANGE_MILES,watch_tails=(),squawk_
         code=row.get('hex','')
         if not isinstance(code,str) or not re.fullmatch(r'~?[0-9a-fA-F]{6}',code) or code.lower() in seen:
             counts['invalidRejected']+=1;continue
+        if only_hex and code.lower() != only_hex:continue
         if row.get('alt_baro')=='ground' or row.get('on_ground') is True or row.get('ground') is True or row.get('category') in ('C1','C2','C3'):
             counts['groundRejected']+=1;continue
         lat,lon,age=row.get('lat'),row.get('lon'),row.get('seen_pos')
@@ -315,7 +404,7 @@ def nearest(data,home,now,range_miles=DEFAULT_RANGE_MILES,watch_tails=(),squawk_
         if altitude is None and row.get('on_ground') is not False:
             counts['invalidRejected']+=1;continue
         metres,bearing,direction=distance_bearing(home['latitude'],home['longitude'],lat,lon)
-        if not alerts_only and metres>range_miles*1609.344:continue
+        if not alerts_only and not only_hex and metres>range_miles*1609.344:continue
         seen.add(code.lower());counts['eligible']+=1
         display,kind,military,flight=display_identity(dict(row,hex=code.lower()))
         tail=identifier(row.get('r'),24);callsign=identifier(row.get('flight'))
@@ -334,7 +423,10 @@ def nearest(data,home,now,range_miles=DEFAULT_RANGE_MILES,watch_tails=(),squawk_
             'fr24Url':fr24,'adsbxUrl':adsbx, '_radio':(lat,lon,baro,row.get('track'),row.get('baro_rate'))})
     if not candidates:return None,counts
     result = min(candidates, key=alert_priority)
-    result['atcHint'], result['atcCode'], result['atcName'] = atc_lookup(*result.pop('_radio'))
+    radio = result.pop('_radio')
+    result['atcHint'], result['atcCode'], result['atcName'] = atc_lookup(*radio, details=result)
+    if result['atcHint'] in ('approachEast', 'approachWest'):
+        result['descendingToFinal'] = radio[4] < 0 and radio[2] <= 6000
     return result,counts
 
 def private_directory(directory):
@@ -398,7 +490,10 @@ def control(directory,payload):
             circuit=read_local(directory/'circuit.json',{})
             if isinstance(circuit,dict):
                 circuit['blocked']=False;circuit['failures']=0
-                circuit.pop('httpStatus', None)
+                next_allowed = circuit.get('nextAllowedAt')
+                if circuit.get('httpStatus') != 429 or not number(next_allowed) or next_allowed <= time.time():
+                    circuit.pop('httpStatus', None)
+                circuit.pop('clockSkew', None)
                 circuit.pop('wideRetryAt', None)
                 write_local(directory/'circuit.json',circuit)
     else:raise ValueError('location_required')
@@ -414,13 +509,16 @@ def query_url(home,range_miles=DEFAULT_RANGE_MILES):
     return f'{API_BASE}/v3/lat/{lat:.1f}/lon/{lon:.1f}/dist/{radius}'
 
 class FeedError(Exception):
-    def __init__(self,code,retry_after=0):self.code=code;self.retry_after=retry_after
+    def __init__(self,code,retry_after=0):
+        self.code=code
+        self.retry_after=retry_after
+        self.diagnostics = {}
 
 def request_stop(_signal, _frame):
     global stopping
     stopping = True
 
-def read_curl(command, shell_parent=None, request_config=None):
+def read_curl(command, shell_parent=None, request_config=None, *, diagnostics=None, supervisor_timeout=10):
     worker_pid = os.getpid()
     libc = ctypes.CDLL(None, use_errno=True)
 
@@ -432,10 +530,13 @@ def read_curl(command, shell_parent=None, request_config=None):
         if os.getppid() != worker_pid:
             os._exit(127)
 
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + supervisor_timeout
+    timing = bytearray()
+    if diagnostics is not None:
+        command = [*command, '--write-out', CURL_TIMING_FORMAT]
     child = subprocess.Popen(
         command, stdin=subprocess.PIPE if request_config is not None else subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, preexec_fn=arm_parent_death,
+        stderr=subprocess.PIPE if diagnostics is not None else subprocess.DEVNULL, preexec_fn=arm_parent_death,
     )
     output = bytearray()
     body_start = None
@@ -445,11 +546,15 @@ def read_curl(command, shell_parent=None, request_config=None):
                 child.stdin.write(request_config)
         with selectors.DefaultSelector() as selector:
             selector.register(child.stdout, selectors.EVENT_READ)
+            if child.stderr is not None:
+                selector.register(child.stderr, selectors.EVENT_READ)
             while True:
                 if stopping or (shell_parent is not None and os.getppid() != shell_parent):
                     raise SystemExit(0)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    if diagnostics is not None:
+                        diagnostics['supervisorTimeout'] = True
                     raise FeedError(0)
                 if not selector.get_map():
                     code = child.poll()
@@ -459,44 +564,67 @@ def read_curl(command, shell_parent=None, request_config=None):
                         return bytes(output)
                     time.sleep(min(remaining, 0.1))
                     continue
-                if not selector.select(min(remaining, 0.1)):
-                    continue
-                limit = MAX_HEADERS + 4 if body_start is None else body_start + MAX_BODY
-                chunk = os.read(child.stdout.fileno(), min(8192, limit - len(output) + 1))
-                if not chunk:
-                    selector.unregister(child.stdout)
-                    continue
-                output.extend(chunk)
-                if body_start is None:
-                    separator = output.find(b'\r\n\r\n')
-                    if separator >= 0:
-                        if separator > MAX_HEADERS:
+                for event, _ in selector.select(min(remaining, 0.1)):
+                    stream = event.fileobj
+                    if stream is child.stderr:
+                        chunk = os.read(event.fd, 4096)
+                        if chunk:
+                            timing.extend(chunk[:MAX_CURL_TIMING_BYTES + 1 - len(timing)])
+                        else:
+                            selector.unregister(stream)
+                        continue
+                    limit = MAX_HEADERS + 4 if body_start is None else body_start + MAX_BODY
+                    chunk = os.read(event.fd, min(8192, limit - len(output) + 1))
+                    if not chunk:
+                        selector.unregister(stream)
+                        continue
+                    output.extend(chunk)
+                    if body_start is None:
+                        separator = output.find(b'\r\n\r\n')
+                        if separator >= 0:
+                            if separator > MAX_HEADERS:
+                                raise FeedError(-1)
+                            body_start = separator + 4
+                        elif len(output) >= MAX_HEADERS + 4:
                             raise FeedError(-1)
-                        body_start = separator + 4
-                    elif len(output) >= MAX_HEADERS + 4:
+                    if body_start is not None and len(output) - body_start > MAX_BODY:
                         raise FeedError(-1)
-                if body_start is not None and len(output) - body_start > MAX_BODY:
-                    raise FeedError(-1)
     finally:
+        exit_code = child.poll()
         child.stdout.close()
-        if child.poll() is None:
+        if child.stderr is not None:
+            child.stderr.close()
+        if exit_code is None:
             child.kill()
             child.wait(timeout=1)
+        if diagnostics is not None:
+            if exit_code is not None:
+                diagnostics['curlExit'] = exit_code
+            # Only accept the exact numeric write-out line. Never keep stderr text.
+            pattern = rb'NA-TIMING ([0-9]{3})' + rb' ([0-9]{1,3}\.[0-9]{6})' * len(CURL_TIMINGS) + rb'\n'
+            match = re.fullmatch(pattern, timing)
+            if match:
+                diagnostics['httpStatus'] = int(match[1])
+                for (key, _), raw in zip(CURL_TIMINGS, match.groups()[1:]):
+                    seconds = float(raw)
+                    diagnostics[key] = max(1, round(seconds * 1000)) if seconds else 0
 
-def fetch(home,range_miles=DEFAULT_RANGE_MILES,shell_parent=None):
-    return fetch_url(query_url(home,range_miles), shell_parent)
+def fetch(home,range_miles=DEFAULT_RANGE_MILES,shell_parent=None, *, diagnostics=None):
+    return fetch_url(query_url(home,range_miles), shell_parent, diagnostics=diagnostics)
 
 
-def fetch_url(url, shell_parent, timeout='8'):
-    command=['curl','-q','--silent','--include','--suppress-connect-headers','--max-time',timeout,
+def fetch_url(url, shell_parent, timeout=NEARBY_REQUEST_TIMEOUT, *, diagnostics=None):
+    command=['curl','-q','--silent','--include','--suppress-connect-headers','--max-time',str(timeout),
         '--connect-timeout','5','--max-filesize',str(MAX_BODY),'--max-redirs','0',
         '--user-agent','NearestAircraft/0.1 personal Omarchy bar widget',
         '--config','-']
     # Keep registrations out of process arguments, even for coverage-wide requests.
     request_config = f'url = "{url}"\n'.encode('ascii')
-    try:response=read_curl(command,shell_parent,request_config)
-    except (OSError,subprocess.TimeoutExpired):raise FeedError(0)
+    if diagnostics is None:
+        diagnostics = {}
     try:
+        response = read_curl(command, shell_parent, request_config,
+                             diagnostics=diagnostics, supervisor_timeout=timeout + 2)
         header,body=response.split(b'\r\n\r\n',1)
         if len(header)>MAX_HEADERS or len(body)>MAX_BODY:raise ValueError()
         status=int(header.splitlines()[0].split()[1])
@@ -509,8 +637,13 @@ def fetch_url(url, shell_parent, timeout='8'):
             except (ValueError,TypeError,OverflowError):pass
         if status!=200:raise FeedError(status,retry)
         return json.loads(body)
-    except FeedError:raise
-    except (ValueError,IndexError,UnicodeError):raise FeedError(-1)
+    except FeedError as error:
+        error.diagnostics = diagnostics
+        raise
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError, UnicodeError) as error:
+        failure = FeedError(0 if isinstance(error, (OSError, subprocess.TimeoutExpired)) else -1)
+        failure.diagnostics = diagnostics
+        raise failure from error
 
 def state(code,configured=False,**extra):
     return dict(schema=1,state=code,configured=configured,nearest=None,generatedAt=time.time(),demo=False,**extra)
@@ -520,6 +653,8 @@ def feed_failure_state(circuit):
         return 'blocked'
     if circuit.get('httpStatus') == 429:
         return 'rateLimited'
+    if circuit.get('clockSkew'):
+        return 'clockSkew'
     return 'offline'
 
 def record_feed_failure(circuit, error, now):
@@ -531,6 +666,45 @@ def record_feed_failure(circuit, error, now):
     circuit.update(failures=failures, httpStatus=status,
                    blocked=400 <= status < 500 and status not in (408, 429),
                    nextAllowedAt=max(circuit['nextAllowedAt'], now + delay))
+    if isinstance(error, ClockSkewError):
+        circuit['clockSkew'] = True
+    else:
+        circuit.pop('clockSkew', None)
+
+def log_feed_failure(directory, scope, error):
+    code = error.code if isinstance(error, FeedError) else -1
+    metrics = error.diagnostics if isinstance(error, FeedError) else {}
+    phase = 'unknown'
+    if code > 0:
+        phase = 'http_response'
+    elif isinstance(error, ClockSkewError):
+        phase = 'clock_skew'
+    elif code < 0:
+        phase = 'invalid_response'
+    elif 'dnsMs' in metrics:
+        phase = 'dns'
+        for key, next_phase in (('dnsMs', 'tcp'), ('tcpMs', 'tls'),
+                                ('tlsMs', 'request_setup'), ('readyMs', 'first_byte'),
+                                ('firstByteMs', 'response_body')):
+            if metrics.get(key):
+                phase = next_phase
+    append_feed_diagnostic(directory, scope, outcome='failure', feedCode=code, phase=phase, **metrics)
+
+def log_slow_feed_success(directory, scope, metrics):
+    if scope in PREVIOUS_TIMEOUT_MS and metrics.get('totalMs', 0) > PREVIOUS_TIMEOUT_MS[scope]:
+        append_feed_diagnostic(directory, scope, outcome='slow_success', **metrics)
+
+def append_feed_diagnostic(directory, scope, **details):
+    record = dict(at=dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'), scope=scope, **details)
+    path = directory / 'feed-diagnostics.json'
+    previous = read_local(path, [], max_bytes=32768)
+    if not isinstance(previous, list):
+        previous = []
+    try:
+        write_local(path, [*previous[-(MAX_FEED_DIAGNOSTICS - 1):], record])
+    except (OSError, ValueError):
+        # Diagnostics are best-effort and must not interfere with feed recovery.
+        pass
 
 def emit(data):
     print(json.dumps(data,allow_nan=False,separators=(',',':')),flush=True)
@@ -542,8 +716,31 @@ def demo_snapshot(kind='airline', watch_tails=()):
     result,_=nearest({'now':now*1000,'ac':[row]},{'latitude':36.2,'longitude':-86.52},now,watch_tails=watch_tails)
     return dict(state('ok',True),nearest=result,demo=True)
 
+def poll_is_current(directory, home):
+    return not stopping and read_local(directory / 'home.json') == home
+
+
+def follow_match(data, home, now, follow_hex, range_miles, watch_tails, squawk_codes, watch_any, squawk_any):
+    if not follow_hex:
+        return None
+    match, _ = nearest(data, home, now, range_miles, watch_tails, squawk_codes, only_hex=follow_hex)
+    if match and match['distanceMi'] > range_miles:
+        if not watch_any:
+            match['watched'] = False
+        if not squawk_any:
+            match['emergencySquawk'] = ''
+    return match
+
+
 def worker(directory,demo=False,range_miles=DEFAULT_RANGE_MILES,watch_tails=(),squawk_codes=EMERGENCY_CODES,
-           *,watch_any=False,squawk_any=False):
+           *,watch_any=False,squawk_any=False,follow_hex=''):
+    if follow_hex and not re.fullmatch('[0-9a-f]{6}', follow_hex):
+        raise ValueError('invalid aircraft address')
+
+    def selected(data):
+        return follow_match(data, home, time.time(), follow_hex, range_miles, watch_tails,
+                            squawk_codes, watch_any, squawk_any)
+
     if demo:
         emit(demo_snapshot(watch_tails=watch_tails))
         while True:time.sleep(INTERVAL);emit(demo_snapshot(watch_tails=watch_tails))
@@ -565,22 +762,36 @@ def worker(directory,demo=False,range_miles=DEFAULT_RANGE_MILES,watch_tails=(),s
         elif not home['enabled']:code='paused'
         elif circuit.get('blocked'):code='blocked'
         elif time.time()<float(circuit.get('nextAllowedAt',0)):
-            code = feed_failure_state(circuit) if circuit.get('failures') else None
+            code = feed_failure_state(circuit) if circuit.get('failures') or circuit.get('httpStatus') == 429 else None
         else:
             # Persist the budget across shell reloads and crashes before issuing the request.
             if time.monotonic()-last_fetch<INTERVAL:time.sleep(.5);continue
             last_fetch=time.monotonic();circuit['nextAllowedAt']=time.time()+INTERVAL
             write_local(directory/'circuit.json',circuit)
             try:
-                data=fetch(home,range_miles,parent)
+                if not poll_is_current(directory, home):
+                    continue
+                diagnostics = {}
+                data=fetch(home,range_miles,parent,diagnostics=diagnostics)
                 candidate,counts=nearest(data,home,time.time(),range_miles,watch_tails,squawk_codes)
+                followed = selected(data)
+                log_slow_feed_success(directory, 'nearby', diagnostics)
                 circuit.update(failures=0,blocked=False)
                 circuit.pop('httpStatus', None)
+                circuit.pop('clockSkew', None)
                 candidates = [candidate] if candidate else []
                 wide_retry_at = circuit.get('wideRetryAt')
-                wide_unavailable = bool(wide_queries and number(wide_retry_at) and time.time() < wide_retry_at)
-                if wide_queries and not wide_unavailable:
-                    for url, tails, codes in wide_queries:
+                queries = wide_queries
+                follow_retry = circuit.get('followRetryAt')
+                follow_deferred = number(follow_retry) and time.time() < follow_retry
+                if follow_hex and not followed and not follow_deferred:
+                    queries += ((f'{API_BASE}/v2/hex/{follow_hex}', (), ()),)
+                wide_unavailable = bool(queries and number(wide_retry_at) and time.time() < wide_retry_at)
+                if queries and not wide_unavailable:
+                    for url, tails, codes in queries:
+                        tracking = not tails and not codes
+                        if tracking and followed:
+                            continue
                         time.sleep(1.05)
                         if stopping or os.getppid() != parent:
                             return 0
@@ -588,16 +799,34 @@ def worker(directory,demo=False,range_miles=DEFAULT_RANGE_MILES,watch_tails=(),s
                         if request_budget > circuit['nextAllowedAt']:
                             circuit['nextAllowedAt'] = request_budget
                             write_local(directory/'circuit.json',circuit)
+                        scope = 'follow' if tracking else 'watchlist' if tails else 'squawk'
+                        timeout = WATCHLIST_REQUEST_TIMEOUT if tails or tracking else SQUAWK_REQUEST_TIMEOUT
+                        if not poll_is_current(directory, home):
+                            break
                         try:
-                            data = fetch_url(url, parent, timeout='2')
+                            diagnostics = {}
+                            data = fetch_url(url, parent, timeout=timeout, diagnostics=diagnostics)
+                            if follow_hex and not followed:
+                                followed = selected(data)
+                            if tracking:
+                                circuit.pop('followRetryAt', None)
+                                continue
                             match, _ = nearest(data, home, time.time(), range_miles, tails, codes, alerts_only=True)
+                            log_slow_feed_success(directory, scope, diagnostics)
                             if match:
                                 candidates.append(match)
                         except (FeedError, ValueError) as error:
-                            wide_unavailable = True
+                            log_feed_failure(directory, scope, error)
                             delay = max(30, error.retry_after) if isinstance(error, FeedError) else 30
+                            if tracking:
+                                # A failed address lookup must not suppress unrelated alerts.
+                                circuit['followRetryAt'] = time.time() + delay
+                                if not isinstance(error, FeedError) or error.code != 429:
+                                    continue
+                            wide_unavailable = True
                             circuit['wideRetryAt'] = time.time() + delay
                             if isinstance(error, FeedError) and error.code == 429:
+                                circuit['httpStatus'] = 429
                                 circuit['nextAllowedAt'] = max(circuit['nextAllowedAt'], circuit['wideRetryAt'])
                             if isinstance(error, FeedError) and 400 <= error.code < 500:
                                 break
@@ -605,14 +834,24 @@ def worker(directory,demo=False,range_miles=DEFAULT_RANGE_MILES,watch_tails=(),s
                 now = time.time()
                 candidate = min((item for item in candidates if now - item['positionTime'] <= MAX_AGE),
                                 key=alert_priority, default=None)
-                emit(dict(state('ok' if candidate else 'empty',True),nearest=candidate,counts=counts,
-                          wideAlertUnavailable=wide_unavailable))
-                last_state = 'requested'
+                if circuit.get('httpStatus') == 429:
+                    last_state = 'rateLimited'
+                    report = state(last_state, True, httpStatus=429)
+                else:
+                    last_state = 'requested'
+                    report = dict(state('ok' if candidate else 'empty',True),nearest=candidate,counts=counts,
+                                  wideAlertUnavailable=wide_unavailable)
+                    if follow_hex:
+                        report['followed'] = followed if followed and now - followed['positionTime'] <= MAX_AGE else None
             except (FeedError,ValueError) as error:
+                log_feed_failure(directory, 'nearby', error)
                 record_feed_failure(circuit, error, time.time())
                 last_state = feed_failure_state(circuit)
-                emit(state(last_state, True, httpStatus=circuit['httpStatus']))
+                report = state(last_state, True, httpStatus=circuit['httpStatus'])
             write_local(directory/'circuit.json',circuit)
+            if not poll_is_current(directory, home):
+                continue
+            emit(report)
             time.sleep(.5);continue
         if code and code!=last_state:emit(state(code,configured));last_state=code
         time.sleep(.5)
@@ -626,6 +865,7 @@ def main():
     parser.add_argument('--quiet-control', action='store_true')
     parser.add_argument('--range-miles',type=int,default=DEFAULT_RANGE_MILES,choices=range(1,MAX_RANGE_MILES+1),metavar='1..100')
     parser.add_argument('--kind',choices=['airline','ga','military'],default='airline')
+    parser.add_argument('--follow-stdin', action='store_true')
     parser.add_argument('--watch-stdin',action='store_true',help='read one watchlist line from stdin at worker startup')
     parser.add_argument('--squawk-codes',default=','.join(EMERGENCY_CODES))
     parser.add_argument('--watch-any-range',action='store_true')
@@ -648,15 +888,21 @@ def main():
     if not args.demo:
         signal.signal(signal.SIGTERM, request_stop)
     try:
+        follow_hex = ''
         watch_tails = ()
         if args.watch_stdin:
             with sys.stdin.buffer as stream:
                 line = stream.readline(MAX_WATCH_LIST + 2)
+                if args.follow_stdin:
+                    address = stream.readline(8)
+                    if not re.fullmatch(b'[0-9a-f]{6}\n', address):
+                        raise ValueError('invalid aircraft address')
+                    follow_hex = address[:6].decode('ascii')
             if len(line) > MAX_WATCH_LIST + 1 or not line.endswith(b'\n'):
                 raise ValueError('invalid_watchlist')
             watch_tails = {tail for token in line[:-1].decode('ascii').split(',') if (tail := identifier(token,24))}
         return worker(args.state_dir,args.demo,args.range_miles,watch_tails,squawk_codes,
-                      watch_any=args.watch_any_range,squawk_any=args.squawk_any_range)
+                      follow_hex=follow_hex,watch_any=args.watch_any_range,squawk_any=args.squawk_any_range)
     except (OSError,ValueError,TypeError,OverflowError):emit(state('error'));return 1
 
 if __name__=='__main__':

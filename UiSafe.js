@@ -56,14 +56,14 @@ function squawkCodes(value) {
 }
 
 var atcDirectories = {
-    kbna: ["nashville", "tower", "approachEast", "approachWest"],
+    kbna: ["nashville", "tower", "approachEast", "approachWest", "nashvilleFinal"],
     katl: ["atlanta", "atlantaTower", "atlantaTowerNorth", "atlantaFinalNorth", "atlantaApproach", "atlantaDeparture"],
     zme: ["memphis", "memphisSmyrna", "memphisClarksville"]
 }
 
 function liveAtcDirectory(hint, facility) {
     if (typeof facility === "string") {
-        if (hint === "center" && /^(Z[A-Z]{2}|TJZS)$/.test(facility))
+        if ((hint === "center" || hint === "regionalCenter") && /^(Z[A-Z]{2}|TJZS)$/.test(facility))
             return facility.toLowerCase()
         if (["airport", "airportTower", "airportApproach", "airportDeparture"].includes(hint)
                 && /^[A-Z0-9]{3,4}$/.test(facility))
@@ -74,9 +74,27 @@ function liveAtcDirectory(hint, facility) {
 
 function atcHint(value, facility) { return liveAtcDirectory(value, facility) ? value : "" }
 
-function liveAtcUrl(hint, facility) {
+// Only official browser player pages, with fixed, manually checked mount names.
+function nashvillePlayer(hint, facility) {
+    if (facility !== "KBNA") return ""
+    var mount
+    switch (hint) {
+    case "tower": mount = "kbna_twr"; break
+    case "approachEast": mount = "kbna_app_east"; break
+    case "approachWest": mount = "kbna_app_west"; break
+    case "nashvilleFinal": mount = "kbna_app_final"; break
+    default: return ""
+    }
+    return "https://www.liveatc.net/hlisten.php?mount=" + mount + "&icao=kbna"
+}
+
+function liveAtcDirectoryUrl(hint, facility) {
     var directory = liveAtcDirectory(hint, facility)
     return directory ? "https://www.liveatc.net/search/?icao=" + directory : ""
+}
+
+function liveAtcUrl(hint, facility) {
+    return nashvillePlayer(hint, facility) || liveAtcDirectoryUrl(hint, facility)
 }
 
 function liveAtcDirectoryChecked(directory) {

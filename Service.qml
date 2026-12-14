@@ -33,20 +33,51 @@ Item {
     readonly property var extraArguments: stateDirectory ? ["--state-dir", stateDirectory] : []
     property var data: ({state:"loading", configured:false, nearest:null})
     property double now: Date.now() / 1000
-    readonly property bool fresh: Safe.current(data, now) && Safe.number(data.nearest.distanceMi) && (data.nearest.distanceMi <= rangeMiles
+    property string followHex: ""
+    property string followLabel: ""
+    readonly property bool following: followHex !== ""
+    readonly property bool nearestFresh: Safe.current(data, now) && Safe.number(data.nearest.distanceMi) && (data.nearest.distanceMi <= rangeMiles
         || (watchAnyRange && data.nearest.watched === true)
         || (squawkAnyRange && activeSquawkCodes !== "" && squawkCodes.includes(data.nearest.emergencySquawk)))
-    readonly property var aircraft: fresh ? data.nearest : null
+    readonly property bool emergencyOverride: following && nearestFresh && !!data.nearest.emergencySquawk && data.nearest.hex !== followHex
+    readonly property var pinned: {
+        var target = data.followed
+        if (!following || !target || target.hex !== followHex || !Safe.number(target.distanceMi)) return null
+        if (data.state !== "ok" && data.state !== "empty") return null
+        return Safe.current({state:"ok", nearest:target, generatedAt:data.generatedAt}, now) ? target : null
+    }
+    readonly property var aircraft: following && !emergencyOverride ? pinned : nearestFresh ? data.nearest : null
+    readonly property bool fresh: !!aircraft
+    readonly property bool waitingForFlight: following && !fresh && (data.state === "ok" || data.state === "empty")
+    function toggleFollow() {
+        if (busy || demo || shuttingDown) return
+        var snapshot = root.data
+        var selected = following ? null : aircraft
+        if (following) {
+            followHex = ""
+            followLabel = ""
+        } else {
+            if (!fresh || !/^[0-9a-f]{6}$/.test(aircraft.hex)) return
+            followLabel = Safe.plain(aircraft.displayId, 24)
+            followHex = aircraft.hex
+        }
+        syncReaderSettings()
+        // Keep the last fresh sample while the worker respects its poll budget.
+        // The usual age and identity checks still apply during this transition.
+        if (snapshot.state === "ok" || snapshot.state === "empty")
+            root.data = Object.assign({}, snapshot, {followed:selected})
+    }
     property int crashCount: 0
     property bool readerMature: false
     property bool shuttingDown: false
     property var pendingControl: ({})
     property string lastAction: ""
-    readonly property bool busy: controller.running
+    property bool pausing: false
+    readonly property bool busy: pausing || controller.running
     signal controlFinished(bool success)
 
     function apply(line) {
-        if (root.intentionalRestart || line.length > 16384) return
+        if (root.pausing || root.intentionalRestart || line.length > 16384) return
         try {
             var value = JSON.parse(line)
             if (value && value.schema === 1 && typeof value.state === "string") {
@@ -59,12 +90,25 @@ Item {
         } catch (e) { root.data = {state:"error", configured:root.data.configured === true, nearest:null} }
     }
     function issue(payload) {
-        if (controller.running || root.demo) return false
+        if (root.busy || root.demo || root.shuttingDown) return false
         root.pendingControl = payload
         root.lastAction = payload.action
+        if (payload.action === "pause") {
+            // Wait for the worker and its curl child to exit before saving
+            // and acknowledging Pause. No queued restart may race this stop.
+            root.pausing = true
+            restartTimer.stop()
+            if (reader.running) {
+                reader.running = false
+                return true
+            }
+        }
+        root.startController()
+        return true
+    }
+    function startController() {
         controller.running = true
         controlDeadline.restart()
-        return true
     }
     function saveHome(latitude, longitude) {
         if (!Safe.number(latitude) || !Safe.number(longitude) || Math.abs(latitude)>90 || Math.abs(longitude)>180) return false
@@ -80,6 +124,7 @@ Item {
     function syncReaderSettings() {
         if (root.settings === null) return
         var options = ["--range-miles", String(root.rangeMiles), "--watch-stdin", "--squawk-codes=" + root.activeSquawkCodes]
+            .concat(root.following ? ["--follow-stdin"] : [])
             .concat(root.watchAnyRange ? ["--watch-any-range"] : [])
             .concat(root.squawkAnyRange ? ["--squawk-any-range"] : [])
             .concat(root.extraArguments).concat(root.demo ? ["--demo"] : [])
@@ -87,10 +132,11 @@ Item {
             return
         root.readerOptions = options
         root.readerWatchTails = root.watchTails
+        if (root.pausing || (root.data.state === "paused" && !reader.running && !root.demo)) return
         root.restartReader()
     }
     function restartReader() {
-        if (root.shuttingDown || !root.ready || root.readerOptions.length === 0) return
+        if (root.shuttingDown || root.pausing || !root.ready || root.readerOptions.length === 0) return
         root.data = {state:"loading", configured:root.data.configured === true, nearest:null}
         root.crashCount = 0
         if (reader.running) {
@@ -108,7 +154,7 @@ Item {
     Timer { interval:1000; repeat:true; running:true; onTriggered:root.now = Date.now()/1000 }
     // A rescan may rebind the widget settings several times as the bar rebuilds.
     Timer { id:settingsTimer; interval:150; onTriggered:root.syncReaderSettings() }
-    Timer { id:restartTimer; interval:1000; onTriggered:if (!root.shuttingDown && !reader.running && root.crashCount<3) reader.running=true }
+    Timer { id:restartTimer; interval:1000; onTriggered:if (!root.shuttingDown && !root.pausing && !reader.running && root.crashCount<3) reader.running=true }
     // A startup message is not enough to forgive a crash. Wait for a
     // successful poll after the worker has survived several polling intervals.
     Timer { id:readerMaturity; interval:30000; onTriggered:root.readerMature = true }
@@ -119,7 +165,7 @@ Item {
         onStarted: {
             root.readerMature = false
             readerMaturity.restart()
-            reader.write(root.readerWatchTails + "\n")
+            reader.write(root.readerWatchTails + "\n" + (root.following ? root.followHex + "\n" : ""))
         }
         command: ["python3", "-B", root.helper, "worker"].concat(root.readerOptions)
         running: false
@@ -127,6 +173,11 @@ Item {
         onExited: function(code, status) {
             if (root.shuttingDown) return
             readerMaturity.stop()
+            if (root.pausing) {
+                root.intentionalRestart = false
+                root.startController()
+                return
+            }
             if (root.intentionalRestart) {
                 root.intentionalRestart = false
                 restartTimer.restart()
@@ -151,10 +202,15 @@ Item {
         stderr: null
         onExited: function(code, status) {
             controlDeadline.stop()
+            if (root.shuttingDown) return
             var success = code === 0 && status === 0
+            root.pausing = false
             if (success) {
                 root.data = {state:root.lastAction === "pause" ? "paused" : "loading", configured:true, nearest:null}
                 if (root.lastAction !== "pause" && !reader.running) root.restartReader()
+            } else if (root.lastAction === "pause") {
+                // Re-read the persisted state if saving Pause failed.
+                root.restartReader()
             }
             root.controlFinished(success)
         }
@@ -164,7 +220,7 @@ Item {
         function openTracker(provider: string): bool { return root.visit(provider) }
         function status(): string {
             return JSON.stringify({state:root.data.state, configured:root.data.configured === true,
-                fresh:root.fresh, demo:root.demo, rangeMiles:root.rangeMiles, workerRunning:reader.running,
+                fresh:root.fresh, following:root.following, demo:root.demo, rangeMiles:root.rangeMiles, workerRunning:reader.running,
                 watchlistCount:root.watchTails ? root.watchTails.split(",").length : 0, defaultTracker:root.defaultTracker,
                 squawkEnabled:root.squawkEnabled, squawkCodes:root.squawkCodes,
                 watchAnyRange:root.watchAnyRange, squawkAnyRange:root.squawkAnyRange,

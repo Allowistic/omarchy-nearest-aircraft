@@ -8,12 +8,12 @@ cp "$ROOT/tests/worker_stub.py" "$PREVIEW/Aircraft/nearest.py"
 cp "$ROOT/tests/worker.qml" "$PREVIEW/shell.qml"
 
 if [ "$#" -eq 0 ]; then
-    set -- slow-exit healthy-run rapid-exits
+    set -- follow pause slow-exit healthy-run rapid-exits
 fi
 failed=0
 for scenario do
     case "$scenario" in
-        slow-exit|healthy-run|rapid-exits) ;;
+        follow|pause|slow-exit|healthy-run|rapid-exits) ;;
         *) printf 'Unknown worker scenario: %s\n' "$scenario" >&2; exit 2 ;;
     esac
     mkdir "$PREVIEW/$scenario"

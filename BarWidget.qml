@@ -29,7 +29,7 @@ BarWidget {
         ? strings.t("alerts.squawk").arg(aircraft.emergencySquawk) : aircraft.watched ? strings.t("alerts.watched") : ""
     readonly property color alertColor: aircraft && aircraft.emergencySquawk ? "#ff5252"
         : aircraft && aircraft.watched ? "#ff992e" : foreground
-    readonly property string stateKey: !svc ? "loading" : svc.data.state === "ok" && !fresh ? "stale" : String(svc.data.state || "loading")
+    readonly property string stateKey: !svc ? "loading" : svc.waitingForFlight ? "waitingForFlight" : svc.data.state === "ok" && !fresh ? "stale" : String(svc.data.state || "loading")
     readonly property string statusText: strings.t("bar." + stateKey, strings.t("bar.error"))
     readonly property string idText: aircraft ? Safe.plain(aircraft.watched ? aircraft.tail : aircraft.displayId,12) : ""
     readonly property string altitudeText: aircraft && Safe.number(aircraft.altitudeFt) ? I18n.formatNumber(Math.round(aircraft.altitudeFt),0) + " ft" : "? ft"
@@ -68,19 +68,33 @@ BarWidget {
                 visible: root.fresh
                 anchors.centerIn: parent
                 spacing: Style.space(5)
-                PlainText {
-                    id: plane
-                    text:root.alertLabel ? "!" : "✈"
-                    anchors.verticalCenter:parent.verticalCenter
-                    color:root.alertLabel ? root.alertColor : Commons.Color.accent
-                    renderType:Text.NativeRendering
+                Row {
+                    id: indicators
+                    spacing: Style.space(2)
+                    anchors.verticalCenter: parent.verticalCenter
+                    PlainText {
+                        objectName: "alertIcon"
+                        visible: root.alertLabel !== ""
+                        text: "!"
+                        color: root.alertColor
+                        renderType: Text.NativeRendering
+                    }
+                    PlainText {
+                        objectName: "flightIcon"
+                        // An unrelated emergency can temporarily take over the bar.
+                        readonly property bool selected: root.svc && root.svc.following && !root.svc.emergencyOverride
+                        visible: selected || !root.alertLabel
+                        text: selected ? "◎" : "✈"
+                        color: Commons.Color.accent
+                        renderType: Text.NativeRendering
+                    }
                 }
                 PlainText {
                     // Natural widths keep short flight IDs close to the numbers.
                     // Only long identifiers yield space when the readout is full.
                     width:Math.max(Style.space(28), Math.min(implicitWidth,
                         (root.vertical ? root.height : root.width) - Style.space(18)
-                        - plane.implicitWidth - altitude.implicitWidth - distance.implicitWidth
+                        - indicators.implicitWidth - altitude.implicitWidth - distance.implicitWidth
                         - dividerOne.implicitWidth - dividerTwo.implicitWidth - readout.spacing * 5))
                     text:root.idText
                     wrapMode:Text.NoWrap

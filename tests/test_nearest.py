@@ -4,10 +4,12 @@ import math
 import os
 from pathlib import Path
 import select
+import socketserver
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -22,6 +24,43 @@ def row(**changes):
     return dict({'hex':'abc123','lat':36.21,'lon':-86.52,'alt_baro':5000,'seen_pos':1,'r':'N123AB','flight':'N123AB','t':'C172'},**changes)
 
 def feed(*rows):return {'now':NOW*1000,'ac':list(rows)}
+
+class FlightTests(unittest.TestCase):
+    def test_terminal_estimates(self):
+        for code, frequency, position in [
+                ('KMIA', '120.500', (25.70,-80.16,4000,310,-700)),
+                ('KMIA', '125.500', (25.70,-80.16,4000,130,700)),
+                ('KORD', '119.000', (41.98,-87.75,4000,270,-700)),
+                ('KJFK', '135.900', (40.64,-73.60,4000,90,700)),
+                ('PANC', '118.300', (61.17,-150.05,700,90,-700)),
+                ('PHNL', '124.800', (21.32,-157.74,4000,90,700)),
+                ('KSEA', None, (47.45,-122.15,4000,270,-700)),
+                ('KMIA', None, (25.79536,-80.13,4000,270,-700))]:
+            with self.subTest(code=code, position=position):
+                details = {}
+                self.assertEqual(n.atc_lookup(*position, details=details)[1], code)
+                self.assertEqual(details.get('atcMHz'), frequency)
+
+    def test_mid_altitude_is_regional_only(self):
+        for lat,lon,center in [(25.7,-80.16,'ZMA'), (36.21,-86.52,'ZME'),
+                               (61.17,-150.05,'ZAN'), (21.32,-157.74,'ZHN')]:
+            self.assertEqual(n.atc_lookup(lat,lon,15000,None,None)[:2], ('regionalCenter', center))
+
+    def test_follow_never_substitutes_a_nearer_or_stale_report(self):
+        def select(*aircraft):
+            return n.follow_match(feed(row(hex='bbb123'),*aircraft), HOME, NOW, 'abc123',
+                                  20, {'N123AB'}, n.EMERGENCY_CODES, False, False)
+        for missing in [row(seen_pos=21),row(alt_baro='ground'),row(hex='eeeeee')]:
+            self.assertIsNone(select(missing))
+        distant = select(row(lat=25.70,lon=-80.16,alt_baro=4000,track=310,baro_rate=-700,squawk='7700'))
+        self.assertEqual(distant['atcMHz'], '120.500')
+        self.assertFalse(distant['watched'] or distant['emergencySquawk'])
+        self.assertEqual(select(row())['hex'], 'abc123')
+
+    def test_invalid_follow_rejected_before_request(self):
+        with self.assertRaises(ValueError):
+            n.worker(None, follow_hex='abc123/xyz')
+
 
 class NearestTests(unittest.TestCase):
     def test_out_of_bounds_timestamp_uses_invalid_feed_path(self):
@@ -57,7 +96,7 @@ class NearestTests(unittest.TestCase):
         self.assertIsNone(n.nearest(data,HOME,NOW)[0])
     def test_future_clock_rejected(self):
         data=feed(row());data['now']+=6000
-        with self.assertRaises(ValueError):n.nearest(data,HOME,NOW)
+        with self.assertRaises(n.ClockSkewError):n.nearest(data,HOME,NOW)
     def test_wrong_timestamp_units_rejected(self):
         data=feed(row());data['now']=NOW
         with self.assertRaises(ValueError):n.nearest(data,HOME,NOW)
@@ -115,6 +154,7 @@ class NearestTests(unittest.TestCase):
     def test_nashville_atc_hints_require_local_position_and_flight_path(self):
         for expected, aircraft in (
             ('approachEast', row(lon=-86.50, track=245, baro_rate=-700)),
+            ('nashvilleFinal', row(lat=36.22, lon=-86.64, alt_baro=2550, track=198, baro_rate=-750)),
             ('approachWest', row(lon=-86.85, track=300, baro_rate=700)),
             ('tower', row(lat=36.155, lon=-86.6782, alt_baro=1050, track=180, baro_rate=-500)),
             ('airport', row(lon=-86.50, track=65, baro_rate=-700)),
@@ -127,13 +167,25 @@ class NearestTests(unittest.TestCase):
                 self.assertEqual(selected['atcHint'], expected)
                 self.assertNotIn('_radio', selected)
 
+    def test_nashville_final_and_handoff_require_a_plausible_descent(self):
+        for track, rate, altitude in [(198, 700, 2550), (235, -750, 2550), (198, -750, 7500)]:
+            hint, _, _ = n.atc_lookup(36.22, -86.64, altitude, track, rate)
+            self.assertNotEqual(hint, "nashvilleFinal")
+        for track, rate, altitude, expected in [(245, -700, 5000, True),
+                                                 (65, 700, 5000, False),
+                                                 (245, -700, 8000, False)]:
+            aircraft = row(lon=-86.50, track=track, baro_rate=rate, alt_baro=altitude)
+            selected, _ = n.nearest(feed(aircraft), HOME, NOW, 40)
+            self.assertEqual(selected["atcHint"], "approachEast")
+            self.assertEqual(selected["descendingToFinal"], expected)
+
     def test_memphis_hint_is_limited_to_conservative_local_high_airspace(self):
         self.assertEqual(n.atc_lookup(36.21, -86.52, 33000, None, None)[0], 'memphisSmyrna')
         self.assertEqual(n.atc_lookup(36.21, -86.52, 38000, None, None)[0], 'memphisClarksville')
         self.assertEqual(n.atc_lookup(36.21, -86.52, 35000, None, None)[0], 'memphis')
         self.assertEqual(n.atc_lookup(36.38, -86.90, 33000, None, None)[0], 'memphis')
         self.assertEqual(n.atc_lookup(37.0, -86.52, 33000, None, None)[0], 'memphis')
-        self.assertEqual(n.atc_lookup(36.21, -86.52, 19000, None, None)[0], '')
+        self.assertEqual(n.atc_lookup(36.21, -86.52, 19000, None, None)[:2], ('regionalCenter', 'ZME'))
         self.assertEqual(n.atc_lookup(36.21, -86.52, None, None, None)[0], '')
 
     def test_atlanta_terminal_uses_runway_alignment_and_falls_back_safely(self):
@@ -279,6 +331,8 @@ class NearestTests(unittest.TestCase):
             self.assertEqual(n.fetch(HOME)['now'],NOW*1000)
             arguments=run.call_args.args[0];self.assertIn('--max-filesize',arguments);self.assertIn('--max-time',arguments)
             self.assertEqual(arguments[:2], ['curl', '-q'])
+            self.assertEqual(arguments[arguments.index('--max-time') + 1], '20')
+            self.assertEqual(run.call_args.kwargs['supervisor_timeout'], 22)
     def test_stream_rejects_oversized_headers_and_body(self):
         for output in (b"H" * 80, b"HTTP/2 200\r\n\r\n" + b"B" * 17):
             with self.subTest(output=output), patch.object(n, "MAX_HEADERS", 64), patch.object(n, "MAX_BODY", 16):
@@ -293,15 +347,100 @@ class NearestTests(unittest.TestCase):
             sys.executable, "-c",
             f"import os; os.write(2, b'x' * 200000); os.write(1, {response!r})",
         ]
-        received = n.read_curl(command)
+        diagnostics = {}
+        received = n.read_curl(command, diagnostics=diagnostics)
         self.assertIsInstance(received, bytes)
         self.assertEqual(received, response)
+        self.assertEqual(diagnostics, {"curlExit": 0})
 
     def test_429_preserves_retry_after(self):
         response=b'HTTP/2 429\r\nretry-after: 120\r\n\r\n{}'
         with patch.object(n,'read_curl',return_value=response):
             with self.assertRaises(n.FeedError) as context:n.fetch(HOME)
             self.assertEqual(context.exception.code,429);self.assertEqual(context.exception.retry_after,120)
+
+class FeedDiagnosticsTests(unittest.TestCase):
+    def test_curl_timeout_records_completed_connection_and_pending_first_byte(self):
+        received = threading.Event()
+        release = threading.Event()
+
+        class Stall(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.recv(4096)
+                received.set()
+                release.wait(3)
+
+        with socketserver.TCPServer(("127.0.0.1", 0), Stall) as server:
+            thread = threading.Thread(target=server.handle_request, daemon=True)
+            server.timeout = 3
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_address[1]}/private-test-sentinel"
+                with patch.dict(os.environ, {"no_proxy": "127.0.0.1"}), self.assertRaises(n.FeedError) as failure:
+                    n.fetch_url(url, None, timeout=0.5)
+                self.assertTrue(received.is_set())
+                error = failure.exception
+                self.assertEqual(error.code, 0)
+                self.assertEqual(error.diagnostics["curlExit"], 28)
+                self.assertGreater(error.diagnostics["readyMs"], 0)
+                self.assertEqual(error.diagnostics["firstByteMs"], 0)
+            finally:
+                release.set()
+                thread.join(timeout=4)
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            n.log_feed_failure(directory, "nearby", error)
+            path = directory / "feed-diagnostics.json"
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            record, = n.read_local(path)
+            self.assertEqual(record["phase"], "first_byte")
+            self.assertNotIn("private-test-sentinel", path.read_text())
+
+    def test_delayed_responses_complete_and_are_logged(self):
+        for scope, delay, timeout in (("nearby", 15.25, n.NEARBY_REQUEST_TIMEOUT),
+                                      ("watchlist", 2.25, n.WATCHLIST_REQUEST_TIMEOUT)):
+            with self.subTest(scope=scope):
+                self.assert_slow_response_logged(scope, delay, timeout)
+
+    def assert_slow_response_logged(self, scope, delay, timeout):
+        class SlowResponse(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.recv(4096)
+                time.sleep(delay)
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+
+        with socketserver.TCPServer(("127.0.0.1", 0), SlowResponse) as server:
+            server.timeout = 3
+            thread = threading.Thread(target=server.handle_request, daemon=True)
+            thread.start()
+            try:
+                metrics = {}
+                url = f"http://127.0.0.1:{server.server_address[1]}/"
+                with patch.dict(os.environ, {"no_proxy": "127.0.0.1"}):
+                    self.assertEqual(n.fetch_url(url, None, timeout, diagnostics=metrics), {})
+            finally:
+                thread.join(timeout=4)
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            n.log_slow_feed_success(directory, scope, metrics)
+            n.log_slow_feed_success(directory, scope, {"totalMs": n.PREVIOUS_TIMEOUT_MS[scope]})
+            record, = n.read_local(directory / "feed-diagnostics.json")
+            self.assertEqual(record["scope"], scope)
+            self.assertEqual(record["outcome"], "slow_success")
+            self.assertGreater(record["firstByteMs"], n.PREVIOUS_TIMEOUT_MS[scope])
+
+    def test_diagnostics_keep_only_recent_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            for status in range(500, 500 + n.MAX_FEED_DIAGNOSTICS + 2):
+                n.log_feed_failure(directory, "watchlist", n.FeedError(status))
+            records = n.read_local(directory / "feed-diagnostics.json", max_bytes=32768)
+            self.assertEqual(len(records), n.MAX_FEED_DIAGNOSTICS)
+            self.assertEqual(records[0]["feedCode"], 502)
+            self.assertEqual(records[-1]["phase"], "http_response")
+
 
 class FeedRecoveryTests(unittest.TestCase):
     def setUp(self):
@@ -311,28 +450,77 @@ class FeedRecoveryTests(unittest.TestCase):
         self.now = NOW
         n.control(self.directory, dict(action="home", **HOME))
 
-    def run_worker(self, responses, report_count):
+    def test_follow_reuses_nearby_then_reacquires_by_address(self):
+        calls = []
+        def lookup(url, *args, **kwargs):
+            calls.append(url)
+            return dict(now=self.now * 1000, ac=[] if len(calls)==1 else [row(lat=25.70,lon=-80.16)])
+        self.run_worker([feed(row(),row(hex='bbbbbb',squawk='7700')),None,None],
+                        3,wide_fetch=lookup,follow_hex='abc123')
+        self.assertEqual(calls, [n.API_BASE+'/v2/hex/abc123']*2)
+        first,lost,found = self.snapshots
+        self.assertEqual(first['nearest']['hex'], 'bbbbbb')
+        self.assertEqual(first['followed']['hex'], 'abc123')
+        self.assertIsNone(lost['followed'])
+        self.assertIsNone(found['nearest'])
+        self.assertEqual(found['followed']['hex'], 'abc123')
+
+    def test_pause_before_follow_lookup(self):
+        def pause(seconds):
+            if seconds == 1.05:
+                n.control(self.directory, {"action":"pause"})
+        _, states = self.run_worker([None],1,on_sleep=pause,follow_hex='abc123')
+        self.assertEqual(states, ['paused'])
+
+    def test_follow_timeout_does_not_block_watchlist(self):
+        def lookup(url, *args, **kwargs):
+            if '/hex/' in url:
+                raise n.FeedError(0)
+            return dict(now=self.now*1000, ac=[row(hex='cccccc',lat=25.7)])
+        self.run_worker([None,None],2,wide_fetch=lookup,follow_hex='abc123',
+                        watch_tails={'N123AB'},watch_any=True)
+        for snapshot in self.snapshots:
+            self.assertFalse(snapshot['wideAlertUnavailable'])
+            self.assertEqual(snapshot['nearest']['hex'],'cccccc')
+
+    def test_follow_reuses_wide_watch_and_honours_rate_limit(self):
+        def lookup(url, *args, **kwargs):
+            self.assertIn('/registration/',url)
+            return dict(now=self.now * 1000, ac=[row(lat=25.70,lon=-80.16)])
+        self.run_worker([None],1,wide_fetch=lookup,follow_hex='abc123',
+                        watch_tails={'N123AB'},watch_any=True)
+        self.assertEqual(self.snapshots[0]['followed']['hex'],'abc123')
+        self.now += 15
+        _, states = self.run_worker([None],1,wide_fetch=n.FeedError(429, 60),follow_hex='abc123')
+        self.assertEqual(states,['rateLimited'])
+
+    def run_worker(self, responses, report_count, *, wide_fetch=None, on_sleep=None, **worker_options):
+        self.snapshots = []
         requests = []
         reports = []
         responses = iter(responses)
 
-        def fetch(*_args):
+        def fetch(*_args, **_kwargs):
             requests.append(self.now)
             result = next(responses)
             if isinstance(result, Exception):
                 raise result
-            return {"now": self.now * 1000, "ac": []}
+            return {"now": self.now * 1000, "ac": []} if result is None else result
 
         def emit(data):
+            self.snapshots.append(data)
             reports.append(data["state"])
             if len(reports) == report_count:
                 n.stopping = True
 
         def sleep(seconds):
             self.now += seconds
+            if on_sleep:
+                on_sleep(seconds)
             self.assertLess(self.now, NOW + 3000, "worker never reached the expected state")
 
         with (patch.object(n, "fetch", side_effect=fetch),
+              patch.object(n, "fetch_url", side_effect=wide_fetch or AssertionError("unexpected Any-range lookup")),
               patch.object(n, "emit", side_effect=emit),
               patch.object(n, "stopping", False),
               patch.object(n.time, "sleep", side_effect=sleep),
@@ -340,11 +528,37 @@ class FeedRecoveryTests(unittest.TestCase):
               patch.object(n.time, "monotonic", side_effect=lambda: self.now),
               patch.object(n.fcntl, "flock", wraps=n.fcntl.flock) as lock):
             try:
-                self.assertEqual(n.worker(self.directory), 0)
+                self.assertEqual(n.worker(self.directory, **worker_options), 0)
             finally:
                 if lock.called:
                     os.close(lock.call_args.args[0])
         return requests, reports
+
+    def test_pause_during_request_spacing_prevents_watchlist_lookup(self):
+        def pause_before_lookup(seconds):
+            if seconds == 1.05:
+                n.control(self.directory, {"action": "pause"})
+
+        requests, reports = self.run_worker(
+            [feed(row())], 1, on_sleep=pause_before_lookup,
+            watch_tails=("N123AB",), watch_any=True, squawk_any=True,
+        )
+        self.assertEqual((requests, reports), ([NOW], ["paused"]))
+
+    def test_pause_during_watchlist_prevents_subsequent_squawk_requests(self):
+        calls = []
+
+        def pause_during_lookup(url, *_args, **_kwargs):
+            calls.append(url)
+            n.control(self.directory, {"action": "pause"})
+            return feed(row())
+
+        _, reports = self.run_worker(
+            [None], 1, wide_fetch=pause_during_lookup,
+            watch_tails=("N123AB",), watch_any=True, squawk_any=True,
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(reports, ["paused"])
 
     def test_outage_recovers_after_more_than_three_failures_and_caps_backoff(self):
         errors = [n.FeedError(status) for status in (0, 503, 408, 0, 502, 0, 503)]
@@ -365,6 +579,51 @@ class FeedRecoveryTests(unittest.TestCase):
         self.assertFalse(circuit["blocked"])
         requests, reports = self.run_worker([None], 2)
         self.assertEqual((requests, reports), ([NOW + 900], ["rateLimited", "empty"]))
+
+    def test_clock_skew_has_a_distinct_status_and_recovers_automatically(self):
+        old_feed = {"now": (NOW - 61) * 1000, "ac": []}
+        requests, reports = self.run_worker([old_feed], 1)
+        self.assertEqual((requests, reports), ([NOW], ["clockSkew"]))
+        requests, reports = self.run_worker([None], 2)
+        self.assertEqual((requests, reports), ([NOW + 20], ["clockSkew", "empty"]))
+        self.assertNotIn("clockSkew", n.read_local(self.directory / "circuit.json"))
+
+    def test_invalid_timestamp_still_reports_feed_unavailable(self):
+        requests, reports = self.run_worker([{"now": NOW, "ac": []}], 1)
+        self.assertEqual((requests, reports), ([NOW], ["offline"]))
+
+    def test_watchlist_rate_limit_survives_restart_and_recovers(self):
+        self.assert_any_range_rate_limit_recovers(watch_tails=("N123AB",), watch_any=True)
+
+    def test_squawk_rate_limit_survives_restart_and_recovers(self):
+        self.assert_any_range_rate_limit_recovers(squawk_codes=("7700",), squawk_any=True)
+
+    def assert_any_range_rate_limit_recovers(self, **worker_options):
+        wide_requests = []
+
+        def wide_fetch(*_args, **_kwargs):
+            wide_requests.append(self.now)
+            if len(wide_requests) == 1:
+                raise n.FeedError(429, 600)
+            return {"now": self.now * 1000, "ac": []}
+
+        requests, reports = self.run_worker([None], 1, wide_fetch=wide_fetch, **worker_options)
+        self.assertEqual((requests, reports), ([NOW], ["rateLimited"]))
+        circuit = n.read_local(self.directory / "circuit.json")
+        cooldown_end = wide_requests[0] + 600
+        self.assertEqual(circuit["nextAllowedAt"], cooldown_end)
+        self.assertEqual(circuit["httpStatus"], 429)
+        self.assertEqual(circuit["failures"], 0)
+        self.assertFalse(circuit["blocked"])
+
+        requests, reports = self.run_worker([None], 2, wide_fetch=wide_fetch, **worker_options)
+        self.assertEqual(reports, ["rateLimited", "empty"])
+        self.assertEqual(len(requests), 1)
+        self.assertGreaterEqual(requests[0], cooldown_end)
+        self.assertLess(requests[0] - cooldown_end, 0.51)
+        self.assertEqual(len(wide_requests), 2)
+        self.assertGreater(wide_requests[1], requests[0])
+        self.assertNotIn("httpStatus", n.read_local(self.directory / "circuit.json"))
 
     def test_provider_restriction_still_requires_manual_retry(self):
         requests, reports = self.run_worker([n.FeedError(403)], 1)
@@ -387,6 +646,19 @@ class LocalStateTests(unittest.TestCase):
             n.control(p,{'action':'pause'});self.assertFalse(n.read_local(p/'home.json')['enabled'])
             n.control(p,{'action':'resume'});self.assertTrue(n.read_local(p/'home.json')['enabled'])
             self.assertEqual(n.read_local(p/'circuit.json')['nextAllowedAt'],NOW+120)
+
+    def test_resume_keeps_an_active_rate_limit_visible(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            n.control(path, dict(action="home", **HOME))
+            n.write_local(path / "circuit.json", {"httpStatus": 429, "nextAllowedAt": NOW + 600})
+            with patch.object(n.time, "time", return_value=NOW):
+                n.control(path, {"action": "pause"})
+                n.control(path, {"action": "resume"})
+            circuit = n.read_local(path / "circuit.json")
+            self.assertEqual(circuit["httpStatus"], 429)
+            self.assertEqual(circuit["nextAllowedAt"], NOW + 600)
+
     def test_invalid_home_does_not_replace_previous(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d);n.control(p,dict(action='home',**HOME));before=(p/'home.json').read_bytes()

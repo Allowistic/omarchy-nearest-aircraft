@@ -1,6 +1,10 @@
 # Nearest Aircraft
 
-![Nearest Aircraft — Nationwide U.S. LiveATC. Promotional artwork.](preview-v0.2.1.png)
+![Nearest Aircraft · Global flight tracking and US LiveATC suggestions](preview-beta.png)
+
+**v0.3.0-beta.1** · [Start here for beta installation and testing](TESTING.md) · [Changes](release-notes.md)
+
+Follow Flight works worldwide wherever ADSB.fi has coverage. The radio suggestions focus on US airspace.
 
 A compact Omarchy bar widget showing the nearest **reported airborne aircraft** to a location you set locally.
 
@@ -16,27 +20,21 @@ A compact Omarchy bar widget showing the nearest **reported airborne aircraft** 
 
 ## Screenshots
 
-Captured in demo mode with synthetic aircraft.
+Synthetic flights captured with the beta widget.
 
-[Miami arrival](screenshots/miami-arrival.png) · [South Florida overflight](screenshots/south-florida-overflight.png) · [Distant watched aircraft](screenshots/distant-watched-aircraft.png) · [Release notes](release-notes.md)
-
-| Emergency squawk | Watched registration |
+| Follow Flight near London | Miami approach and watchlist |
 | --- | --- |
-| ![Red emergency alert in the bar](screenshots/nearest-aircraft-emergency.png) | ![Orange watchlist match in the bar](screenshots/nearest-aircraft-watchlist.png) |
+| ![Follow Flight](screenshots/00-global-follow.png) | ![Watched and followed](screenshots/02-miami-approach.png) |
 
-[Settings and tracker selection](screenshots/nearest-aircraft-settings.png) · [Emergency squawk in aircraft details](screenshots/nearest-aircraft-emergency-details.png)
-
-| Nashville approach and departure | Memphis Center sector estimate |
-| --- | --- |
-| ![Nashville East shows the likely frequency and a LiveATC button](screenshots/liveatc-nashville-east.png) | ![Smyrna High shows 118.875 MHz and a no matching feed message](screenshots/liveatc-memphis-center.png) |
-
-[Independent alert-range settings](screenshots/alert-range-settings.png) · [Distant watched aircraft](screenshots/alert-range-watchlist.png) · [Distant emergency squawk](screenshots/alert-range-squawk.png)
+[Start following](screenshots/01-follow-flight.png) · [Nashville player](screenshots/03-nashville-player.png) · [Miami Center](screenshots/04-miami-center.png) · [Memphis coverage gap](screenshots/05-memphis-no-feed.png)
 
 ## Requirements
 
 Omarchy Quattro with the Quickshell service/bar-widget plugin API, **Python 3** and **curl** on PATH. No API key or paid subscription is needed. The Python helper uses only the standard library. Node.js and Qt Test are needed only for the developer checks below.
 
-## Install
+## Install the public version
+
+For the beta ZIP, follow [TESTING.md](TESTING.md) instead.
 
 Review the code and install using Omarchy's plugin manager:
 
@@ -86,13 +84,20 @@ Enter one or more registrations under **Watched tail numbers**, separated by com
 
 The **Default tracker** menu saves your choice between ADS-B Exchange, Flightradar24, AirNav Radar (RadarBox) and FlightAware. ADS-B Exchange is the default. Left-click an active aircraft in the bar to open your choice in the default browser. Right-click opens the aircraft details. The watchlist and tracker choice are saved in Omarchy's shell settings.
 
+## Follow Flight (local trial)
+
+Right-click a fresh contact with a standard ICAO address and choose **Follow this aircraft**. The selection lasts until **Stop following** or a shell/service restart. Closing the popup leaves it active. An emergency alert temporarily takes priority and the popup identifies the retained selection. Other contacts do not replace a lost flight. **Awaiting position** means the selected aircraft has no fresh airborne report, including after landing.
+
+Following uses the aircraft address, so a change of address cannot be followed automatically. When existing reports lack a fresh position, the worker can send that address to ADSB.fi for an additional lookup outside your search radius. Pause stops requests. The selection stays in memory and does not change the saved watchlist or alert ranges.
+
 ## Listen on LiveATC
 
 Right-click the widget for a LiveATC shortcut when it can match the displayed aircraft to a U.S. airport or Center. Your saved location is used to measure distance and apply your search radius. The displayed aircraft's position, altitude and flight path determine the ATC suggestion, including for distant Any-range alerts.
 
-- **Airports:** The bundled FAA data covers public-use airports across all 50 states. The popup can suggest an airport, tower, approach or departure directory. It uses airport elevation, distance and track and withholds the shortcut when nearby airport matches are too close to call. Selected Nashville and Atlanta cases show specific frequency estimates. [FAA airport data](https://catalog.data.gov/dataset/aviation-facilities)
-- **Centers:** High-altitude reports well inside the bundled FAA upper airspace boundaries get a Center directory. The two Memphis sector estimates remain available. Other Center matches leave the sector frequency unknown. [FAA airspace boundaries](https://www.arcgis.com/home/item.html?id=67885972e4e940b2aa6d74024901c561)
-- **LiveATC coverage:** The button opens the provider’s public directory. If the directory hasn’t been manually checked, the popup says **LiveATC feed availability unverified**. The two Memphis no-feed notes reflect a manual check of those exact frequencies. Controller assignments and feed availability can change. [LiveATC feed directory](https://www.liveatc.net/feedindex.php)
+- **Airports:** The bundled FAA data covers public-use airports across all 50 states. The popup can suggest an airport, tower, approach or departure directory. It uses airport elevation, distance and track and withholds the shortcut when nearby airport matches are too close to call. FAA primary tower, approach and departure records support estimates across the US. Ambiguous channels, unknown runways and sector edges can leave the frequency unknown. Operating hours and active controller assignments are not verified. [FAA airport data](https://catalog.data.gov/dataset/aviation-facilities)
+- **Centers:** Between 10,000 and 20,000 ft, a regional directory may be available outside terminal matches. High-altitude reports well inside the bundled FAA upper airspace boundaries get a Center directory. The two Memphis sector estimates remain available. Other Center matches leave the sector frequency unknown. [FAA airspace boundaries](https://www.arcgis.com/home/item.html?id=67885972e4e940b2aa6d74024901c561)
+- **Nashville:** For a matched KBNA aircraft, the main button opens LiveATC’s browser player for Tower, East, West or Final. West also carries Final. A descending aircraft aligned with a [Nashville runway](https://www.faa.gov/air_traffic/publications/atpubs/aip_html/part3_ad_2.0_tennessee.html) can receive a Final estimate. A secondary button suggests a possible handoff when appropriate. **Browse Nashville feeds** opens the full directory. These are estimates and the aircraft’s actual radio assignment may differ.
+- **LiveATC coverage:** Other facilities and uncertain Nashville matches open the provider’s public directory. If the directory hasn’t been manually checked, the popup says **LiveATC feed availability unverified**. The two Memphis no-feed notes reflect a manual check of those exact frequencies. Controller assignments and feed availability can change. [LiveATC feed directory](https://www.liveatc.net/feedindex.php)
 
 ## Pause, disable or remove
 
@@ -147,6 +152,13 @@ If the bar shows **Feed unavailable** or **Feed rate limited**, it will try agai
 ```sh
 omarchy-shell shaggyrs6.nearest-aircraft.service status
 ```
+
+The worker gives nearby requests up to 20 seconds and watchlist requests up to
+6 seconds. It keeps up to 48 recent failures or unusually slow successes in the private local file
+`$XDG_STATE_HOME/nearest-aircraft/feed-diagnostics.json` (normally under
+`~/.local/state`). It records the request type, exit status and elapsed time
+at connection milestones when curl can report them. The file contains
+no URLs, locations, registrations, squawk values or aircraft responses.
 
 ## Development checks
 

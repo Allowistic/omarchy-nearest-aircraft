@@ -16,7 +16,42 @@ ShellRoot {
             try {
                 service.settings = {rangeMiles: 20, watchTails: "N123AB"}
                 var scenario = service.stateDirectory.split("/").pop()
-                if (scenario === "slow-exit") {
+                if (scenario === "follow") {
+                    tryVerify(() => service.fresh, 5000)
+                    service.toggleFollow()
+                    tryVerify(() => service.data.starts === 2 && service.pinned !== null, 5000)
+                    compare(service.aircraft.hex, "abc123")
+                    compare(service.aircraft.distanceMi, 800)
+                    compare(service.data.tail, "N123AB")
+                    var original = service.data
+                    service.data = Object.assign({}, original, {followed:null})
+                    verify(service.waitingForFlight && !service.fresh)
+                    service.data = Object.assign({}, original, {followed:Object.assign({}, original.followed, {hex:"cccccc"})})
+                    verify(!service.fresh)
+                    service.data = Object.assign({}, original, {nearest:Object.assign({}, original.nearest, {emergencySquawk:"7700"})})
+                    verify(service.emergencyOverride)
+                    compare(service.aircraft.hex, "bbbbbb")
+                    service.data = original
+                    compare(service.aircraft.hex, "abc123")
+                    service.toggleFollow()
+                    tryVerify(() => service.data.starts === 3, 5000)
+                    verify(!service.following && service.fresh)
+                } else if (scenario === "pause") {
+                    tryVerify(() => service.data.starts === 1, 5000)
+                    verify(service.setEnabled(false))
+                    verify(service.busy)
+                    verify(!service.setEnabled(true))
+                    tryVerify(() => !service.busy, 4000)
+                    compare(service.data.state, "paused")
+                    service.settings = {rangeMiles: 30, watchTails: "N456CD", watchAnyRange: true}
+                    wait(1500)
+                    compare(service.data.state, "paused")
+                    verify(service.setEnabled(true))
+                    tryVerify(() => service.data.starts === 2, 5000)
+                    compare(service.data.rangeMiles, 30)
+                    compare(service.data.tail, "N456CD")
+                    compare(service.crashCount, 0)
+                } else if (scenario === "slow-exit") {
                     tryVerify(() => service.data.starts === 1, 5000)
                     // An equivalent settings rebind must leave the worker running.
                     service.settings = {rangeMiles: 20, watchTails: "N123AB"}
